@@ -1,0 +1,10 @@
+[server]
+maxUploadSize = 200
+headless = false
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+primaryColor = "#2a78d6"
+font = "sans serif"
