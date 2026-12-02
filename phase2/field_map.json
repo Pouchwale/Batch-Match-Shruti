@@ -1,0 +1,27 @@
+{
+  "_help": "Left side = field name in the API reply, right side = Phase 2 field name. Fill this in once the API documentation is known. Phase 2 fields: see the Field guide sheet in the upload template.",
+  "jobs": {
+    "JobNo": "job_no",
+    "FGItemName": "fg_name",
+    "DeliveryDate": "delivery_date",
+    "Priority": "priority",
+    "LayerNo": "layer_no",
+    "Material": "material",
+    "Structure": "structure",
+    "B2BWidth": "b2b",
+    "InsideB2BWidth": "inside_b2b",
+    "RequiredWidth": "required_width",
+    "RequiredQtyKg": "required_kg"
+  },
+  "stock": {
+    "BatchNo": "batch_no",
+    "ItemName": "material",
+    "WidthMM": "width",
+    "QtyKg": "qty_kg",
+    "ReservedQtyKg": "reserved_kg",
+    "Status": "status",
+    "Warehouse": "warehouse",
+    "RollType": "roll_type",
+    "LengthM": "length_m"
+  }
+}

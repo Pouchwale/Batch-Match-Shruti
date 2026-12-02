@@ -1,7 +1,8 @@
 """Jumbo-roll consumption & wastage engine.
 
-Rules (fixed, from the analysis brief): usable baby roll 200-1300 mm; Layer 1 = CEILING(B2B,10);
-Layer 2 = Layer 3 = CEILING(Inside B2B,10)+10; width and KG methods kept separate.
+Rules: usable baby roll 200-1300 mm.
+Layer widths for an FG order: printing layer (L1) = CEILING(B2B,10);
+barrier and sealant layers (L2, L3, and L4 if present) = CEILING(Inside B2B,10) + 10.
 """
 import re, math, io
 from functools import reduce
@@ -40,6 +41,31 @@ def load_excel(src, sheet=0):
     for c in ['Batch No', 'Batch Item Code', 'Parent Batch No', 'GRN Batch No', 'GRN Item Code', 'Utilization Type',
               'Batch Type', 'Prod Order Status', 'FG Item Code', 'UOM', 'Used In Layer']:
         if c in df: df[c] = df[c].astype('string').str.strip().astype(object).where(df[c].notna(), np.nan)
+    return complete_columns(df)
+
+
+def complete_columns(df):
+    """The SAP query export (Decal-Match.xlsm, sheet Decal_Match) has 6 columns fewer than the BM export. Fill them:
+    Batch Level = blank for a GRN batch, 1 when the parent is the GRN batch itself, else 2 (the same rule BM uses:
+    checked on all 46,670 BM batch rows, 100% equal). Batch Current Stock is blank here; the server fills it from the
+    live stock API (fill_current_stock). UOM, Batch Attribute 1/2 and No of Issue Docs are only carried along."""
+    if 'Batch Level' not in df.columns and {'Batch Type', 'Parent Batch No', 'GRN Batch No'} <= set(df.columns):
+        grn = df['Batch Type'].astype(str).str.strip().eq('GRN Batch')
+        first = df['Parent Batch No'].astype(str) == df['GRN Batch No'].astype(str)
+        df['Batch Level'] = np.where(grn, np.nan, np.where(first, 1.0, 2.0))
+    for c in ('UOM', 'Batch Attribute 1', 'Batch Attribute 2', 'Batch Current Stock', 'No of Issue Docs'):
+        if c not in df.columns:
+            df[c] = np.nan
+    return df
+
+
+def fill_current_stock(df, stock):
+    """Batch Current Stock from a live stock list {(batch no, item code): kg}, only where the file has no figure."""
+    if not stock:
+        return df
+    key = list(zip(df['Batch No'].astype(str), df['Batch Item Code'].astype(str)))
+    live = pd.Series([stock.get(k, 0.0) for k in key], index=df.index, dtype=float)
+    df['Batch Current Stock'] = pd.to_numeric(df['Batch Current Stock'], errors='coerce').fillna(live)
     return df
 
 
@@ -47,12 +73,28 @@ def missing_columns(df):
     return [c for c in REQUIRED_COLUMNS if c not in df.columns]
 
 
+EXCLUDE_MATERIALS = ['80 gsm cromo paper']  # left out of every figure (paper, not film)
+
+
+def drop_excluded(df):
+    """Rows whose GRN or batch item is an excluded material. Returns (kept rows, number dropped)."""
+    pat = '|'.join(EXCLUDE_MATERIALS)
+    m = pd.Series(False, index=df.index)
+    for col in ('GRN Item Name', 'Batch Item Name'):
+        if col in df.columns:
+            m |= df[col].astype(str).str.lower().str.contains(pat, regex=True, na=False)
+    return df[~m].copy(), int(m.sum())
+
+
 def run(df):
+    df, n_excl = drop_excluded(df)
     T = build(df)
-    T['conv'] = add_scrap(T['conv'], T['po'])
+    T['conv'] = add_scrap(T['conv'])
     R = analyze(T, df)
     R = scrap_reports(T, R)
-    R = fg_excess(df, R)
+    R = layer_reports(R)
+    R = ideal_reports(T, R)
+    R['H'].update({'excl_rows': n_excl, 'excl_materials': ', '.join(EXCLUDE_MATERIALS)})
     return T, R
 
 
@@ -165,6 +207,10 @@ def build(df):
                                                  src_rows=('SrcRow', rows_ref)).reset_index()
     conv_set = set(df['Slitting Prod Order No'].dropna())
     po['is_conv'] = po['Production Order No'].isin(conv_set)
+    # Inside B2B blank or a dummy value (e.g. 1) -> estimate it as B2B - INSIDE_GAP (when B2B itself is real)
+    po['inside_b2b_file'] = po['inside_b2b']
+    po['inside_estimated'] = ~(po['inside_b2b'] >= MIN_B2B) & (po['b2b'] >= MIN_B2B)
+    po.loc[po['inside_estimated'], 'inside_b2b'] = po.loc[po['inside_estimated'], 'b2b'] - INSIDE_GAP
     po['calc_L1'] = np.ceil(po['b2b'] / 10) * 10
     po['calc_L23'] = np.ceil(po['inside_b2b'] / 10) * 10 + 10
     iss = iss.merge(po[['Production Order No', 'is_conv', 'po_status', 'fg_code', 'fg_name']], on='Production Order No', how='left')
@@ -278,8 +324,6 @@ def build(df):
             r['lt200_lane_mm'] = sum(w for s in sets for w in s if w < 200)
             r['remaining_mm'] = sum(rem)
             r['remaining_per_set'] = '+'.join(f'{x:g}' for x in rem)
-            r['rem_unusable_mm'] = sum(x for x in rem if 0.5 < x < 200)
-            r['rem_reusable_mm'] = sum(x for x in rem if x >= 200)
             r['rem_negative_mm'] = sum(x for x in rem if x < -0.5)
             r['complete_sets'] = sum(1 for x in rem if abs(x) <= 0.5)
             r['k_kg_est'] = (r['lane_mm_total'] / (W * kgf)) if pd.notna(kgf) and kgf > 0 else np.nan
@@ -322,7 +366,82 @@ def build(df):
     conv['unaccounted_kg'] = conv['in_kg'] - conv['out_kg']
     conv['yield_pct'] = np.where(conv['in_kg'] > 0, conv['out_kg'] / conv['in_kg'], np.nan)
 
-    return {'bat': bat, 'iss': iss, 'po': po, 'conv': conv, 'cin': cin, 'iss_lines': iss_lines}
+    # GRN (jumbo) master straight from the GRN columns of the export, one row per GRN Batch No
+    grn = df[df['GRN Batch No'].notna()].groupby(df['GRN Batch No'].astype(str)).agg(
+        grn_no=('GRN No', 'first'), grn_date=('GRN Date', 'first'), vendor=('Vendor Name', 'first'),
+        item_name=('GRN Item Name', 'first'), width=('GRN Width MM', 'first'), qty=('GRN Batch Qty', 'first'))
+    return {'bat': bat, 'iss': iss, 'po': po, 'conv': conv, 'cin': cin, 'iss_lines': iss_lines, 'grn': grn}
+
+
+INSIDE_DEFAULT = 390  # Inside B2B equal to 390 or a multiple is treated as a default value
+MIN_B2B = 50          # B2B / Inside B2B below this (mm) is a dummy ERP value -> treated as missing
+INSIDE_GAP = 18       # Inside B2B missing / dummy -> taken as B2B - 18 mm
+
+
+def layer_by_item(item_name):
+    """Old rule (no longer used for the layer): no '+' in the item name = printing; '+' = barrier/sealant."""
+    return 'Barrier/Sealant' if '+' in str(item_name) else 'Printing'
+
+
+_FILM_RE = re.compile(r'(met(?:alli[sz]|ali[sz])?(?:ed)?\s*(?:pet|polyester))|(met(?:alli[sz]|ali[sz])?(?:ed)?\s*bopp)|(foil)'
+                      r'|(bopa|nylon)|(bopp)|(cpp)|(pet|polyester)|(l?ldpe|natural|milky|\bpe\b)|(paper|kraft|chromo)', re.I)
+_FILM_KEYS = ['METPET', 'METBOPP', 'FOIL', 'NY', 'BOPP', 'CPP', 'PET', 'LDPE', 'PAPER']
+_MIC_RE = re.compile(r'(\d+(?:\.\d+)?)\s*mic', re.I)
+
+
+def _film_keys(text):
+    """Film types named in a text, in order, consecutive duplicates removed (e.g. 'LDPE(NaturalGeneral)' -> [LDPE])."""
+    out = []
+    for m in _FILM_RE.finditer(str(text)):
+        k = _FILM_KEYS[m.lastindex - 1]
+        if not out or out[-1] != k:
+            out.append(k)
+    return out
+
+
+def structure_layers(structure):
+    """Excel 'Structure' (e.g. 'Matte BOPP 25mic / METPET 12mic / LDPE 90mic') -> list of layers, outermost first.
+    Each layer = (text, film keys, micron). Parts are split on '/'; a part naming several films without '+'
+    (e.g. 'METPET 12mic LDPE') is split into one layer per film; 'Allu Foil + PET' stays one layer."""
+    layers = []
+    for part in str(structure or '').split('/'):
+        part = part.strip()
+        keys = _film_keys(part)
+        if not keys:
+            continue
+        if '+' in part or len(keys) == 1:
+            mic = _MIC_RE.findall(part)
+            layers.append((part, set(keys), float(mic[-1]) if mic else np.nan))
+        else:
+            for k in keys:
+                layers.append((part, {k}, np.nan))
+    return layers
+
+
+def layer_from_structure(material, structure):
+    """Layer number (1 = outermost = printing) of a roll in the FG's Structure column; 0 = not found.
+    The roll's film types (each part of a '+' laminate) are looked up in the structure; a laminate covers
+    several layers and gets the outermost one. If a film appears twice (e.g. PET / PET / LDPE) the layer with the
+    same micron is taken, else the first."""
+    lay = structure_layers(structure)
+    if not lay:
+        return 0, ''
+    found = []
+    for part in str(material).split('+'):
+        ks = _film_keys(part)
+        if not ks:
+            continue
+        mic = _MIC_RE.findall(part)
+        mic = float(mic[0]) if mic else np.nan
+        cand = [i for i, (_, k, _m) in enumerate(lay) if ks[0] in k]
+        if not cand:
+            continue
+        same = [i for i in cand if pd.notna(mic) and abs(lay[i][2] - mic) < 0.6]
+        found.append((same or cand)[0])
+    if not found:
+        return 0, ''
+    i = min(found)
+    return i + 1, lay[i][0]
 
 
 def analyze(T, raw):
@@ -368,26 +487,48 @@ def analyze(T, raw):
     # ---------------- FG layer width check ----------------
     fgi = li[~li.is_conv & li.is_film].merge(
         po[['Production Order No', 'po_date', 'po_status', 'fg_code', 'fg_name', 'layers', 'structure', 'b2b', 'inside_b2b',
-            'file_L1', 'file_L2', 'file_L3', 'b2b_n']], on='Production Order No', how='left', suffixes=('', '_po'))
+            'inside_b2b_file', 'inside_estimated', 'file_L1', 'file_L2', 'file_L3', 'b2b_n']], on='Production Order No', how='left', suffixes=('', '_po'))
     fgi = fgi[fgi['fg_code_po'].astype(str).str.startswith('FG')].copy()
-    fgi['calc_L1'] = np.ceil(fgi.b2b / 10) * 10
-    base23 = np.ceil(fgi.inside_b2b / 10) * 10 + 10
-    fgi['calc_L2'] = np.where(fgi.layers >= 2, base23, np.nan)
-    fgi['calc_L3'] = np.where(fgi.layers >= 3, base23, np.nan)
-
-    def infer_layer(r):
-        w = r['width']; c = {}
-        if pd.notna(r['calc_L1']): c['L1'] = r['calc_L1']
-        if pd.notna(r['calc_L2']): c['L2/L3' if pd.notna(r['calc_L3']) else 'L2'] = r['calc_L2']
-        if not c or pd.isna(w):
-            return pd.Series(['No B2B data', np.nan, np.nan])
-        ok = {k: v for k, v in c.items() if v <= w + 0.5}
-        if not ok:
-            k = min(c, key=lambda k: abs(c[k] - w))
-            return pd.Series([f'Roll narrower than required ({k})', c[k], w - c[k]])
-        k = min(ok, key=lambda k: w - ok[k])
-        return pd.Series([k, ok[k], w - ok[k]])
-    fgi[['inferred_layer', 'required_width', 'extra_width_mm']] = fgi.apply(infer_layer, axis=1)
+    fgi = fgi[fgi['Batch Item Code'].astype(str).str.upper().str.startswith('RMPO')].copy()  # material items only (not MAC resources)
+    fgi['material'] = fgi['bkey'].map(bat.drop_duplicates('bkey').set_index('bkey')['material'])
+    # Layer rule: printing (L1) = CEILING(B2B,10); barrier/sealant (L2, L3, L4) = CEILING(Inside B2B,10) + 10
+    nl = fgi.layers.fillna(1)
+    # B2B / Inside B2B below MIN_B2B (e.g. the dummy value 1 in the ERP) is treated as missing -> 'No B2B data'
+    fgi['b2b_dummy'] = fgi.b2b < MIN_B2B
+    fgi['inside_dummy'] = fgi.inside_b2b < MIN_B2B
+    L1 = np.ceil(fgi.b2b.where(~fgi.b2b_dummy) / 10) * 10
+    L2 = np.ceil(fgi.inside_b2b.where(~fgi.inside_dummy) / 10) * 10 + 10
+    fgi['inside_default'] = fgi.inside_b2b.isna() | (fgi.inside_b2b % INSIDE_DEFAULT == 0)
+    fgi['calc_L1'] = L1
+    fgi['calc_L2'] = L2.where(nl >= 2)
+    fgi['calc_L3'] = L2.where(nl >= 3)
+    fgi['calc_L4'] = L2.where(nl >= 4)
+    # Layer from the Excel: 'Used In Layer' when the ERP filled it; otherwise the roll's film found in the FG's
+    # 'Structure' column (layer 1 = outermost = printing; layer 2+ = barrier/sealant).
+    pairs = fgi[['material', 'structure']].astype(str).drop_duplicates()
+    lmap = {(m, s): layer_from_structure(m, s) for m, s in pairs.itertuples(index=False)}
+    ls = [lmap[(m, s)] for m, s in zip(fgi.material.astype(str), fgi.structure.astype(str))]
+    fgi['layer_no'] = [l[0] for l in ls]
+    fgi['layer_in_structure'] = [l[1] for l in ls]
+    uil = pd.to_numeric(fgi.used_in_layer.astype(str).str.extract(r'(\d+)')[0], errors='coerce')
+    fgi['layer_no'] = uil.fillna(fgi.layer_no).astype(int)
+    fgi['layer_source'] = np.where(uil.notna(), 'Used In Layer', np.where(fgi.layer_no > 0, 'Structure', 'Not found'))
+    fgi['material_layer'] = np.select([fgi.layer_no.eq(1), fgi.layer_no.ge(2)], ['Printing', 'Barrier/Sealant'],
+                                      'Not in structure')
+    fgi['layer_label'] = np.where(fgi.layer_no > 0, 'L' + fgi.layer_no.astype(str) + ' ' + fgi.material_layer, fgi.material_layer)
+    w = fgi.width
+    isp = fgi.material_layer.eq('Printing')
+    isb = fgi.material_layer.eq('Barrier/Sealant')
+    nodata = w.isna() | (isp & L1.isna()) | (isb & L2.isna())
+    req = pd.Series(np.where(isp, L1, np.where(isb, L2, np.nan)), index=fgi.index)
+    fits = w >= req - 0.5
+    fgi['inferred_layer'] = np.select(
+        [nodata, ~(isp | isb), fits & isp, fits & isb],
+        ['No B2B data', 'Layer not identified', 'Printing (L1)', 'Barrier/Sealant (L2+)'], 'Roll narrower than required')
+    fgi['required_width'] = np.where(nodata, np.nan, req)
+    fgi['extra_width_mm'] = w - fgi['required_width']
+    ok = fgi.inferred_layer.isin(['Printing (L1)', 'Barrier/Sealant (L2+)'])
+    fgi['extra_kg'] = np.where(ok, fgi.issued_kg * fgi.extra_width_mm / w, 0.0)
     fgi['roll_class'] = np.select([fgi.width < 200, fgi.width > 1300], ['Unusable (<200 mm)', 'INVALID (>1300 mm)'], 'Usable 200-1300 mm')
     fgi['inside_gt_b2b'] = fgi.inside_b2b > fgi.b2b
     fgi['layer4_rule_missing'] = fgi.layers >= 4
@@ -427,13 +568,12 @@ def analyze(T, raw):
     by_w = s[s.conf_ok].groupby('W').agg(
         orders=('conv_po', 'size'), jumbo_sets=('sets', 'sum'), total_W_mm=('total_W_mm', 'sum'),
         usable_mm=('usable_lane_mm', 'sum'), lt200_lane_mm=('lt200_lane_mm', 'sum'),
-        rem_unusable_mm=('rem_unusable_mm', 'sum'), rem_reusable_mm=('rem_reusable_mm', 'sum'),
         complete_sets=('complete_sets', 'sum'), in_kg=('in_kg', 'sum')).reset_index()
     recon = conv[conv.kg_reconcilable]
     kgw = recon.groupby('W').agg(recon_orders=('conv_po', 'size'), recon_in_kg=('in_kg', 'sum'), recon_out_kg=('out_kg', 'sum'),
                                  recon_out_lt200_kg=('out_lt200_kg', 'sum')).reset_index()
     by_w = by_w.merge(kgw, on='W', how='left')
-    by_w['width_waste_pct'] = (by_w.lt200_lane_mm + by_w.rem_unusable_mm) / by_w.total_W_mm
+    by_w['width_waste_pct'] = by_w.lt200_lane_mm / by_w.total_W_mm
     by_w['width_util_pct'] = by_w.usable_mm / by_w.total_W_mm
     by_w['unaccounted_pct'] = (by_w.recon_in_kg - by_w.recon_out_kg) / by_w.recon_in_kg
     R['by_w'] = by_w.sort_values('in_kg', ascending=False)
@@ -446,17 +586,15 @@ def analyze(T, raw):
     combo = s[s.conf_ok].groupby(['W', 'combo']).agg(
         orders=('conv_po', 'size'), sets=('sets', 'sum'), in_kg=('in_kg', 'sum'),
         remaining_per_set=('remaining_per_set', 'first'), total_W_mm=('total_W_mm', 'sum'),
-        usable_mm=('usable_lane_mm', 'sum'), unusable_mm=('lt200_lane_mm', 'sum'), rem_unusable_mm=('rem_unusable_mm', 'sum'),
-        rem_reusable_mm=('rem_reusable_mm', 'sum'), sample_orders=('conv_po', plist),
+        usable_mm=('usable_lane_mm', 'sum'), unusable_mm=('lt200_lane_mm', 'sum'), sample_orders=('conv_po', plist),
         materials=('in_materials', lambda x: ' | '.join(sorted(set(x)))[:120])).reset_index()
     combo['width_util_pct'] = combo.usable_mm / combo.total_W_mm
-    combo['width_waste_pct'] = (combo.unusable_mm + combo.rem_unusable_mm) / combo.total_W_mm
+    combo['width_waste_pct'] = combo.unusable_mm / combo.total_W_mm
     R['combo'] = combo
     R['best'] = combo[(combo.width_util_pct >= 0.999)].sort_values(['orders', 'in_kg'], ascending=False).head(60)
-    R['lt200'] = combo[(combo.rem_unusable_mm > 0) | (combo.unusable_mm > 0)].sort_values('width_waste_pct', ascending=False)
-    R['reuse'] = combo[combo.rem_reusable_mm > 0].sort_values('rem_reusable_mm', ascending=False)
+    R['lt200'] = combo[combo.unusable_mm > 0].sort_values('width_waste_pct', ascending=False)
     # worst individual orders (width + kg)
-    R['worst_width'] = s[s.conf_ok].assign(width_waste_pct=lambda x: (x.lt200_lane_mm + x.rem_unusable_mm) / x.total_W_mm) \
+    R['worst_width'] = s[s.conf_ok].assign(width_waste_pct=lambda x: x.lt200_lane_mm / x.total_W_mm) \
         .sort_values(['width_waste_pct', 'in_kg'], ascending=False).head(100)
     R['worst_kg'] = recon.assign(loss_pct=lambda x: x.unaccounted_kg / x.in_kg).sort_values('unaccounted_kg', ascending=False).head(100)
 
@@ -465,8 +603,8 @@ def analyze(T, raw):
                                        materials=('in_materials', 'first'), W=('W', 'first')).reset_index()
     it['unaccounted_kg'] = it.in_kg - it.out_kg; it['unaccounted_pct'] = it.unaccounted_kg / it.in_kg
     wi = s[s.conf_ok].groupby('in_items').agg(w_orders=('conv_po', 'size'), total_W_mm=('total_W_mm', 'sum'),
-            usable_mm=('usable_lane_mm', 'sum'), unusable_mm=('lt200_lane_mm', 'sum'), rem_unusable_mm=('rem_unusable_mm', 'sum')).reset_index()
-    wi['width_waste_pct'] = (wi.unusable_mm + wi.rem_unusable_mm) / wi.total_W_mm
+            usable_mm=('usable_lane_mm', 'sum'), unusable_mm=('lt200_lane_mm', 'sum')).reset_index()
+    wi['width_waste_pct'] = wi.unusable_mm / wi.total_W_mm
     it = it.merge(wi, on='in_items', how='outer')
     nm = bat.drop_duplicates('Batch Item Code').set_index('Batch Item Code')['item_name']
     it['item_name'] = it['in_items'].map(lambda x: nm.get(x, ''))
@@ -509,8 +647,7 @@ def analyze(T, raw):
         obs = sl[sl.in_materials == fam]
         fam_rows.append({'material': fam, 'baby_kg_ge200': dem.sum(), 'top_widths_covering_85pct': ', '.join(f'{int(w)}' for w in top.index),
                          'jumbo_widths_bought': ', '.join(map(str, bought)),
-                         'observed_width_waste_pct': (obs.lt200_lane_mm.sum() + obs.rem_unusable_mm.sum()) / obs.total_W_mm.sum() if len(obs) else np.nan,
-                         'observed_reusable_rem_pct': obs.rem_reusable_mm.sum() / obs.total_W_mm.sum() if len(obs) else np.nan})
+                         'observed_width_waste_pct': obs.lt200_lane_mm.sum() / obs.total_W_mm.sum() if len(obs) else np.nan})
     cand = pd.DataFrame(cand_rows); fam = pd.DataFrame(fam_rows).sort_values('baby_kg_ge200', ascending=False)
     rec = []
     for f, g in cand.groupby('material'):
@@ -539,7 +676,7 @@ def analyze(T, raw):
     H['recon_loss_kg'] = (recon.in_kg - recon.out_kg).clip(lower=0).sum()
     ok = s[s.conf_ok]
     H['w_orders'] = len(ok); H['w_total'] = ok.total_W_mm.sum(); H['w_usable'] = ok.usable_lane_mm.sum()
-    H['w_lt200'] = ok.lt200_lane_mm.sum(); H['w_rem_unusable'] = ok.rem_unusable_mm.sum(); H['w_rem_reusable'] = ok.rem_reusable_mm.sum()
+    H['w_lt200'] = ok.lt200_lane_mm.sum()
     H['slit_in_total'] = conv[conv.type.isin(['Slitting', 'Rewind / same width'])].in_kg.sum()
     R['H'] = H
     return R
@@ -596,43 +733,28 @@ def find_remnants(R, width, tol=10, material=None):
 
 
 # ---------------------------------------------------------------- scrap by width rule
-SCRAP_WIDTH = 200  # mm: any strip or baby roll narrower than this is scrap
+SCRAP_WIDTH = 200  # mm: a baby roll narrower than this is scrap; nothing else counts as slitting waste
 
 
-def add_scrap(conv, po=None):
-    """Waste per slitting order = extra issue + width-rule scrap.
+def add_scrap(conv):
+    """Width-rule scrap per slitting order.
 
-    Extra issue = jumbo kg issued - max(required kg, baby-roll kg made); required kg = Prod Order Planned Qty.
-                  (Extra that was made into baby rolls is output, not waste.)
-
-    Edge strip  = jumbo width - sum of baby-roll widths, when < 200 mm  -> scrap
-    Narrow roll = any baby roll < 200 mm                                -> scrap
-    Strip >= 200 mm                                                     -> reusable remnant (not scrap)
-    KG = input KG x (width / total jumbo width): every lane of one jumbo has the same length and GSM.
+    Waste = baby rolls narrower than 200 mm, and nothing else.
+    KG = input KG x (width of rolls < 200 mm / total jumbo width): every lane of one jumbo has the same length and GSM.
     """
     c = conv.copy()
     slit = c['type'].isin(['Slitting', 'Rewind / same width'])
     has = slit & (c['sets'].fillna(0) > 0) & (c['in_kg'] > 0)
-    if po is not None:
-        c['planned_kg'] = c['conv_po'].map(po.set_index('Production Order No')['po_planned_qty'])
-    else:
-        c['planned_kg'] = np.nan
-    c['excess_kg'] = (c['in_kg'] - np.maximum(c['planned_kg'], c['out_kg'])).clip(lower=0).where(has & c['planned_kg'].notna(), 0.0).fillna(0.0)
-    used = c['in_kg'] - c['excess_kg']   # material actually needed for the order; width rule applies to this
     inv = c['pattern_confidence'].eq('Invalid')
     c['scrap_scope'] = np.where(has, 'Yes', 'No')
     c['scrap_scope_note'] = np.select(
         [~slit, slit & ~has, has & inv],
         ['Not slitting (' + c['type'].astype(str) + ')', 'No jumbo width / input kg', 'Baby widths exceed jumbo: only narrow rolls counted'], '')
     tw = c['total_W_mm'].where(c['total_W_mm'] > 0)
-    share = lambda col: (used * c[col].fillna(0) / tw).where(has, 0.0).fillna(0.0)
-    c['scrap_strip_kg'] = share('rem_unusable_mm').where(~inv, 0.0)
-    c['scrap_narrow_kg'] = share('lt200_lane_mm').where(~inv, c['out_lt200_kg'].where(has, 0.0))
-    c['width_scrap_kg'] = c['scrap_strip_kg'] + c['scrap_narrow_kg']
-    c['scrap_kg'] = c['width_scrap_kg'] + c['excess_kg']
+    share = lambda col: (c['in_kg'] * c[col].fillna(0) / tw).where(has, 0.0).fillna(0.0)
+    c['scrap_kg'] = share('lt200_lane_mm').where(~inv, c['out_lt200_kg'].where(has, 0.0))
     c['usable_kg_w'] = share('usable_lane_mm').where(~inv, (c['out_kg'] - c['out_lt200_kg']).where(has, 0.0))
-    c['reusable_kg_w'] = share('rem_reusable_mm').where(~inv, 0.0)
-    c['scrap_mm'] = (c['rem_unusable_mm'].fillna(0) + c['lt200_lane_mm'].fillna(0)).where(has, 0.0)
+    c['scrap_mm'] = c['lt200_lane_mm'].fillna(0).where(has, 0.0)
     c['scrap_pct'] = np.where(has, c['scrap_kg'] / c['in_kg'], np.nan)
     c['booked_above_rule_kg'] = np.where(has, (c['out_kg'] - c['out_lt200_kg']) - c['usable_kg_w'], np.nan)
     c['po_month'] = pd.to_datetime(c['po_date']).dt.strftime('%Y-%m')
@@ -645,9 +767,8 @@ def scrap_reports(T, R):
     c = T['conv']
     s = c[c.scrap_scope == 'Yes'].copy()
     s['combo'] = s['pattern'].fillna('').str.split(' / ').apply(lambda L: ' / '.join(sorted(set(L))))
-    agg = dict(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum'), scrap_strip_kg=('scrap_strip_kg', 'sum'),
-               scrap_narrow_kg=('scrap_narrow_kg', 'sum'), excess_kg=('excess_kg', 'sum'), scrap_kg=('scrap_kg', 'sum'), usable_kg=('usable_kg_w', 'sum'),
-               reusable_kg=('reusable_kg_w', 'sum'), orders_with_scrap=('scrap_kg', lambda x: int((x > 0.001).sum())))
+    agg = dict(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum'), scrap_kg=('scrap_kg', 'sum'), usable_kg=('usable_kg_w', 'sum'),
+               orders_with_scrap=('scrap_kg', lambda x: int((x > 0.001).sum())))
     def grp(keys):
         g = s.groupby(keys, dropna=False).agg(**agg).reset_index()
         g['scrap_pct'] = g.scrap_kg / g.in_kg
@@ -657,32 +778,420 @@ def scrap_reports(T, R):
     R['sc_item'] = grp(['in_items'])
     R['sc_month'] = grp('po_month').sort_values('po_month')
     R['sc_combo'] = grp(['W', 'combo']).query('scrap_kg > 0')
+    mm = s.assign(narrow_x=s.lt200_lane_mm.fillna(0)).groupby(['W', 'combo']).agg(
+        sets_=('sets', 'sum'), narrow_=('narrow_x', 'sum'), tw_=('total_W_mm', 'sum'),
+        materials=('in_materials', lambda x: ', '.join(sorted(set(x.dropna().astype(str)))))).reset_index()
+    mm['waste_mm'] = mm.narrow_ / mm.sets_          # width of baby rolls < 200 mm per jumbo
+    mm['waste_pct_w'] = mm.narrow_ / mm.tw_
+    R['sc_combo'] = R['sc_combo'].merge(mm[['W', 'combo', 'materials', 'waste_mm', 'waste_pct_w']], on=['W', 'combo'], how='left')
+    # material view in mm: width of baby rolls < 200 mm per jumbo roll (average over all jumbos of that material)
+    mt = s.assign(narrow_x=s.lt200_lane_mm.fillna(0)).groupby('in_materials', dropna=False).agg(
+        jumbos=('sets', 'sum'), narrow_=('narrow_x', 'sum'), tw_=('total_W_mm', 'sum'),
+        jumbo_widths=('W', lambda x: ', '.join(f'{v:g}' for v in x.value_counts().index[:4]) + (f' (+{x.nunique() - 4} more)' if x.nunique() > 4 else ''))
+    ).reset_index()
+    mt['avg_jumbo_mm'] = mt.tw_ / mt.jumbos
+    mt['waste_mm'] = mt.narrow_ / mt.jumbos
+    mt['waste_pct_w'] = mt.narrow_ / mt.tw_
+    R['sc_mat'] = R['sc_mat'].merge(mt[['in_materials', 'jumbos', 'jumbo_widths', 'avg_jumbo_mm', 'waste_mm', 'waste_pct_w']],
+                                    on='in_materials', how='left')
     R['sc_cert'] = grp('certainty')
     R['sc_orders'] = s[s.scrap_kg > 0].sort_values('scrap_kg', ascending=False)
     H = R['H']
-    H.update({'sc_orders': len(s), 'sc_in_kg': s.in_kg.sum(), 'sc_strip_kg': s.scrap_strip_kg.sum(),
-              'sc_narrow_kg': s.scrap_narrow_kg.sum(), 'sc_excess_kg': s.excess_kg.sum(),
-              'sc_excess_orders': int((s.excess_kg > 0.001).sum()), 'sc_kg': s.scrap_kg.sum(), 'sc_usable_kg': s.usable_kg_w.sum(),
-              'sc_reusable_kg': s.reusable_kg_w.sum(), 'sc_orders_with_scrap': int((s.scrap_kg > 0.001).sum()),
+    H.update({'sc_orders': len(s), 'sc_in_kg': s.in_kg.sum(), 'sc_kg': s.scrap_kg.sum(), 'sc_usable_kg': s.usable_kg_w.sum(),
+              'sc_orders_with_scrap': int((s.scrap_kg > 0.001).sum()),
               'sc_inferred_kg': s.loc[s.certainty == 'Inferred cut plan', 'scrap_kg'].sum(),
               'sc_excluded_orders': int((c.scrap_scope == 'No').sum()), 'sc_excluded_kg': c.loc[c.scrap_scope == 'No', 'in_kg'].sum()})
     H['sc_pct'] = H['sc_kg'] / H['sc_in_kg'] if H['sc_in_kg'] else np.nan
     return R
 
 
-def fg_excess(raw, R):
-    """Extra issue on FG (pouch) orders per work-order line: issued kg - Line Planned Qty (kg)."""
-    d = raw[raw['WO Line No'].notna() & raw['Production Order No'].notna()]
-    d = d[d['FG Item Code'].astype(str).str.startswith('FG')]
-    u = d.drop_duplicates(['Production Order No', 'WO Line No', 'Batch No', 'Issued Qty This Batch', 'First Issue No'])
-    g = u.groupby(['Production Order No', 'WO Line No']).agg(
-        fg_code=('FG Item Code', 'first'), fg_name=('FG Item Name', 'first'), planned_kg=('Line Planned Qty', 'first'),
-        issued_kg=('Issued Qty This Batch', 'sum'), batches=('Batch No', lambda x: ' | '.join(sorted(set(map(str, x))))),
-        material=('Batch Item Name', 'first'), po_date=('Prod Order Date', 'first')).reset_index()
-    g['excess_kg'] = (g.issued_kg - g.planned_kg).clip(lower=0).fillna(0.0)
-    R['fg_excess'] = g.sort_values('excess_kg', ascending=False)
+# ---------------------------------------------------------------- stage 2: roll wider than the layer needs
+LAYER_OK = ['Printing (L1)', 'Barrier/Sealant (L2+)']
+
+
+def _wide(df, keys, extra=()):
+    """One row per key with Printing (p_*) and Barrier/Sealant (b_*) figures side by side, plus totals."""
+    out = None
+    for lay, pre in (('Printing (L1)', 'p_'), ('Barrier/Sealant (L2+)', 'b_')):
+        cols = ['lines', 'issued_kg', 'extra_kg'] + list(extra)
+        d = df[df.inferred_layer == lay][list(keys) + cols].rename(columns={c: pre + c for c in cols})
+        out = d if out is None else out.merge(d, on=list(keys), how='outer')
+    for pre in ('p_', 'b_'):
+        out[pre + 'extra_pct'] = out[pre + 'extra_kg'] / out[pre + 'issued_kg']
+    out['issued_kg'] = out[['p_issued_kg', 'b_issued_kg']].sum(axis=1, min_count=1)
+    out['extra_kg'] = out[['p_extra_kg', 'b_extra_kg']].sum(axis=1, min_count=1).fillna(0)
+    out['extra_pct'] = out.extra_kg / out.issued_kg
+    hp, hb = out.p_issued_kg.notna(), out.b_issued_kg.notna()
+    out['layers_found'] = np.select([hp & hb, hb], ['Both layers', 'Barrier/Sealant only (no printing rolls in file)'],
+                                    'Printing only (no barrier/sealant rolls in file)')
+    return out.sort_values('extra_kg', ascending=False).reset_index(drop=True)
+
+
+def layer_reports(R):
+    """Extra width of rolls issued to FG orders over the layer rule.
+
+    Base = all film kg issued to FG orders whose layer is identified (rolls narrower than the rule are in the
+    base with 0 extra), so each layer's % is extra kg / all film issued to that layer.
+    """
+    f = R['fgi']
+    s = f[f.material_layer.isin(['Printing', 'Barrier/Sealant']) & (f.inferred_layer != 'No B2B data')].copy()
+    s['status'] = s.inferred_layer
+    s['inferred_layer'] = s.material_layer.map({'Printing': LAYER_OK[0], 'Barrier/Sealant': LAYER_OK[1]})
+    s['po_month'] = pd.to_datetime(s['po_date']).dt.strftime('%Y-%m')
+    s['exact'] = s.extra_width_mm.abs() <= 0.5
+    s['narrow'] = s.status.eq('Roll narrower than required')
+    s['extra_fit'] = s.extra_width_mm.where(~s.narrow)
+    # mm measures (no kg): per roll issue, issued mm = roll width, required mm = layer rule, extra mm = issued - required
+    # (0 when the roll is narrower than required). Extra % (mm) = sum extra mm / sum issued mm.
+    s['extra_mm'] = s.extra_width_mm.clip(lower=0).where(~s.narrow, 0.0)
+    s['required_kg'] = s.issued_kg - s.extra_kg   # = Issued Qty x required mm / issued mm (issued kg if narrower)
+    agg = dict(lines=('issued_kg', 'size'), orders=('Production Order No', 'nunique'), issued_kg=('issued_kg', 'sum'),
+               extra_kg=('extra_kg', 'sum'), exact_lines=('exact', 'sum'), narrow_lines=('narrow', 'sum'),
+               avg_extra_mm=('extra_fit', 'mean'),
+               issued_mm=('width', 'sum'), required_mm=('required_width', 'sum'), extra_mm=('extra_mm', 'sum'),
+               required_kg=('required_kg', 'sum'))
+
+    def mmpct(g):
+        g['extra_mm_pct'] = g.extra_mm / g.issued_mm
+        return g
+
+    def grp(keys):
+        g = mmpct(s.groupby(keys, dropna=False).agg(**agg).reset_index())
+        g['extra_pct'] = g.extra_kg / g.issued_kg
+        return g.sort_values('extra_kg', ascending=False)
+    R['ly_layer'] = grp('inferred_layer')
+    R['ly_mat'] = grp('item_name')
+    R['ly_fg'] = grp(['fg_code_po', 'fg_name_po'])
+    k = ['fg_code_po', 'fg_name_po']
+    isp_, isb_ = s.inferred_layer.eq(LAYER_OK[0]), s.inferred_layer.eq(LAYER_OK[1])
+    req_kg = s.issued_kg - s.extra_kg   # kg at the width the layer needs (issued kg minus the extra-width kg)
+    used_kg = s.issued_kg / s.required_width * s.width   # user rule: issued kg / required mm x issued mm, per roll issue
+    wlist = lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique())) or '-'
+    sp = s.assign(p_issued_kg=s.issued_kg.where(isp_, 0.0), b_issued_kg=s.issued_kg.where(isb_, 0.0),
+                  p_required_kg=req_kg.where(isp_, 0.0), b_required_kg=req_kg.where(isb_, 0.0),
+                  p_used_kg=used_kg.where(isp_, 0.0), b_used_kg=used_kg.where(isb_, 0.0),
+                  p_req_w=s.required_width.where(isp_), b_req_w=s.required_width.where(isb_),
+                  p_iss_w=s.width.where(isp_), b_iss_w=s.width.where(isb_)).groupby(k, dropna=False).agg(
+        p_issued_kg=('p_issued_kg', 'sum'), p_required_kg=('p_required_kg', 'sum'), p_used_kg=('p_used_kg', 'sum'),
+        b_issued_kg=('b_issued_kg', 'sum'), b_required_kg=('b_required_kg', 'sum'), b_used_kg=('b_used_kg', 'sum'),
+        p_req_width=('p_req_w', wlist), b_req_width=('b_req_w', wlist),
+        p_iss_width=('p_iss_w', wlist), b_iss_width=('b_iss_w', wlist))
+    sp['used_kg'] = sp.p_used_kg + sp.b_used_kg
+    mats = (s.assign(o=s.inferred_layer.eq(LAYER_OK[1])).sort_values(['o', 'material'])
+            .groupby(k, dropna=False).material.apply(lambda x: ' / '.join(dict.fromkeys(x.dropna().astype(str)))).rename('materials'))
+    R['ly_fg'] = R['ly_fg'].merge(sp.reset_index(), on=k, how='left').merge(mats.reset_index(), on=k, how='left')
+    # FG item view: one row per FG item + material (materials are not merged into one cell)
+    km = k + ['material_layer', 'material']
+    fm = s.assign(used_kg=used_kg).groupby(km, dropna=False).agg(
+        **agg, used_kg=('used_kg', 'sum'),
+        req_width=('required_width', wlist), iss_width=('width', wlist)).reset_index()
+    fm['extra_pct'] = fm.extra_kg / fm.issued_kg
+    fm = mmpct(fm)
+    fm['fg_extra'] = fm.groupby(k, dropna=False).extra_kg.transform('sum')
+    fm['lay_o'] = fm.material_layer.ne('Printing')
+    R['ly_fg_mat'] = fm.sort_values(['fg_extra', 'fg_code_po', 'lay_o', 'extra_kg'], ascending=[False, True, True, False]) \
+                       .drop(columns=['fg_extra', 'lay_o']).reset_index(drop=True)
+    # same, one row per production order (Production Order No in the Excel) + material
+    kp = ['Production Order No', 'po_date'] + k + ['layer_no', 'layer_label', 'material_layer', 'material']
+    pm = s.groupby(kp, dropna=False).agg(**agg, req_width=('required_width', wlist), iss_width=('width', wlist),
+                                         structure=('structure', 'first')).reset_index()
+    pm = mmpct(pm)
+    pm['po_no'] = pd.to_numeric(pm['Production Order No'], errors='coerce').astype('Int64').astype(str)
+    R['ly_po_mat'] = pm.sort_values(['Production Order No', 'layer_no', 'extra_mm'], ascending=[True, True, False]) \
+                       .reset_index(drop=True)
+    R['ly_month'] = grp('po_month').sort_values('po_month')
+    R['ly_width'] = mmpct(s[~s.narrow].groupby('extra_width_mm').agg(**agg).reset_index().assign(
+        extra_pct=lambda g: g.extra_kg / g.issued_kg)).sort_values('extra_width_mm')
+    R['ly_lines'] = s.sort_values('extra_kg', ascending=False)
+    R['ly_fg_layer'] = grp(['inferred_layer', 'fg_code_po', 'fg_name_po'])
+    ws = lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique()))
+    ms = s.groupby(['inferred_layer', 'material'], dropna=False).agg(**agg).reset_index()
+    tw = s.groupby(['inferred_layer', 'material', 'width'], dropna=False).issued_kg.sum().reset_index().sort_values('issued_kg', ascending=False)
+    tw = tw.groupby(['inferred_layer', 'material'], dropna=False).width.apply(
+        lambda x: ', '.join(f'{v:g}' for v in x.head(4)) + (f' (+{len(x) - 4} more)' if len(x) > 4 else '')).rename('roll_widths')
+    ms = ms.merge(tw.reset_index(), on=['inferred_layer', 'material'], how='left')
+    ms['extra_pct'] = ms.extra_kg / ms.issued_kg
+    ms = mmpct(ms)
+    ms['layer'] = ms.inferred_layer.map({LAYER_OK[0]: 'Printing', LAYER_OK[1]: 'Barrier/Sealant'})
+    R['ly_mat_sum'] = ms.sort_values(['layer', 'extra_kg'], ascending=[False, False]).reset_index(drop=True)
+    mj = s.groupby(['material', 'Production Order No', 'po_date', 'fg_name_po'], dropna=False).agg(
+        **agg, roll_widths=('width', ws), required=('required_width', ws)).reset_index()
+    mj['extra_pct'] = mj.extra_kg / mj.issued_kg
+    mj = mmpct(mj)
+    mj['job'] = pd.to_numeric(mj['Production Order No'], errors='coerce').astype('Int64').astype(str)
+    R['ly_mat_jobs'] = mj.sort_values('extra_kg', ascending=False).reset_index(drop=True)
+    j = s.groupby(['inferred_layer', 'Production Order No', 'po_date', 'fg_code_po', 'fg_name_po'], dropna=False).agg(
+        **agg, roll_widths=('width', lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique()))),
+        required=('required_width', lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique()))),
+        materials=('item_name', lambda x: ', '.join(sorted(x.dropna().astype(str).unique())))).reset_index()
+    j['extra_pct'] = j.extra_kg / j.issued_kg
+    j['job'] = pd.to_numeric(j['Production Order No'], errors='coerce').astype('Int64').astype(str)
+    R['ly_jobs'] = j.sort_values('extra_kg', ascending=False)
+    R['ly_fg_wide'] = _wide(R['ly_fg_layer'], ['fg_code_po', 'fg_name_po'])
+    R['ly_jobs_wide'] = _wide(j, ['job', 'po_date', 'fg_code_po', 'fg_name_po'], extra=['roll_widths', 'required', 'materials'])
+    nar = f[f.inferred_layer == 'Roll narrower than required']
     H = R['H']
-    H.update({'fg_lines': len(g), 'fg_planned_kg': g.planned_kg.sum(), 'fg_issued_kg': g.issued_kg.sum(),
-              'fg_excess_kg': g.excess_kg.sum(), 'fg_excess_lines': int((g.excess_kg > 0.001).sum()),
-              'fg_line_eq_issue_share': float(((g.issued_kg - g.planned_kg).abs() < 0.01).mean()) if len(g) else np.nan})
+    H.update({'ly_lines': len(s), 'ly_orders': int(s['Production Order No'].nunique()), 'ly_kg': s.issued_kg.sum(),
+              'ly_extra_kg': s.extra_kg.sum(), 'ly_exact_lines': int(s.exact.sum()),
+              'ly_narrow_lines': len(nar), 'ly_narrow_kg': nar.issued_kg.sum(),
+              'ly_nodata_lines': int((f.inferred_layer == 'No B2B data').sum()), 'ly_all_lines': len(f),
+              'ly_unknown_lines': int((f.inferred_layer == 'Layer not identified').sum()),
+              'ly_unknown_kg': f.loc[f.inferred_layer == 'Layer not identified', 'issued_kg'].sum(),
+              'ly_narrow_p': int((nar.material_layer == 'Printing').sum()), 'ly_narrow_b': int((nar.material_layer == 'Barrier/Sealant').sum()),
+              'ly_inside_default_pct': float(f.inside_default.mean()) if len(f) else 0.0,
+              'ly_jobs_no_print': int(R['ly_jobs_wide'].layers_found.str.startswith('Barrier').sum()),
+              'ly_jobs_no_barrier': int(R['ly_jobs_wide'].layers_found.str.startswith('Printing only').sum()),
+              'ly_jobs_total': len(R['ly_jobs_wide']),
+              'ly_issued_mm': s.width.sum(), 'ly_required_mm': s.required_width.sum(), 'ly_extra_mm': s.extra_mm.sum(),
+              'ly_dummy_lines': int(((f.material_layer == 'Printing') & f.b2b_dummy | (f.material_layer == 'Barrier/Sealant') & f.inside_dummy).sum()),
+              'ly_dummy_orders': int(f.loc[f.b2b_dummy | f.inside_dummy, 'Production Order No'].nunique()),
+              'ly_inside_est_lines': int(((f.material_layer == 'Barrier/Sealant') & f.inside_estimated.fillna(False).astype(bool)).sum()),
+              'ly_inside_est_orders': int(f.loc[f.inside_estimated.fillna(False).astype(bool), 'Production Order No'].nunique())})
+    H['ly_pct'] = H['ly_extra_kg'] / H['ly_kg'] if H['ly_kg'] else np.nan
+    H['ly_mm_pct'] = H['ly_extra_mm'] / H['ly_issued_mm'] if H['ly_issued_mm'] else np.nan
     return R
+
+
+# ---------------------------------------------------------------- ideal jumbo and baby-roll sizes (from the history in the file)
+IDEAL_MIN_ORDERS = 20   # a jumbo width needs at least this many slitting orders to be judged
+IDEAL_MIN_ROLLS = 20    # a baby-roll width needs at least this many rolls to be judged
+IDEAL_MIN_ORDERS_MAT = 5   # same, within one material
+IDEAL_MIN_ROLLS_MAT = 10
+
+
+def _top_share(df, key, col, w, n=3):
+    """key -> 'material (share%)' for the n materials with the most weight w."""
+    g = df.groupby([key, col])[w].sum().reset_index()
+    g['sh'] = g[w] / g.groupby(key)[w].transform('sum')
+    g = g.sort_values([key, 'sh'], ascending=[True, False])
+    return g.groupby(key).apply(lambda x: ', '.join(f'{m} ({p:.0%})' for m, p in zip(x[col].head(n), x.sh.head(n))), include_groups=False)
+
+
+def ideal_reports(T, R):
+    """Which jumbo widths and baby-roll widths worked best in the data provided.
+
+    Jumbo width   : Ideal = used in >= IDEAL_MIN_ORDERS slitting orders AND waste % at or below the overall slitting waste %.
+    Baby-roll width: Ideal = >= IDEAL_MIN_ROLLS rolls AND cut in zero-waste orders at least as often as the average roll.
+    Best cut plans: jumbo width + baby widths that left no waste (exact cut plans only), most kg first.
+    """
+    c = T['conv']
+    s = c[c.scrap_scope == 'Yes'].copy()
+    s['combo'] = s['pattern'].fillna('').str.split(' / ').apply(lambda L: ' / '.join(sorted(set(L))))
+    s['clean'] = s.scrap_kg < 0.001
+    overall = s.scrap_kg.sum() / s.in_kg.sum() if s.in_kg.sum() else np.nan
+
+    plans = (s[s.clean & (s.certainty == 'Exact')].groupby(['W', 'combo'])
+             .agg(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum')).reset_index().sort_values('in_kg', ascending=False))
+    best = plans.drop_duplicates('W').set_index('W').combo
+
+    j = s.groupby('W').agg(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum'), scrap_kg=('scrap_kg', 'sum'),
+                           zero_waste_orders=('clean', 'sum')).reset_index()
+    j['scrap_pct'] = j.scrap_kg / j.in_kg
+    j['zero_waste_pct'] = j.zero_waste_orders / j.orders
+    j['share_kg'] = j.in_kg / j.in_kg.sum()
+    j['best_plan'] = j.W.map(best).fillna('-')
+    j['verdict'] = np.select([j.orders < IDEAL_MIN_ORDERS, j.scrap_pct <= overall + 1e-12],
+                             ['Too few orders to judge', 'Ideal'], 'Review')
+    j['materials'] = j.W.map(_top_share(s, 'W', 'in_materials', 'in_kg'))
+    R['id_jumbo'] = j.sort_values('in_kg', ascending=False)
+
+    # same table per material (jumbo material = material slit)
+    best_m = plans_m = (s[s.clean & (s.certainty == 'Exact')].groupby(['in_materials', 'W', 'combo'])
+                        .agg(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum')).reset_index().sort_values('in_kg', ascending=False))
+    best_m = plans_m.drop_duplicates(['in_materials', 'W']).set_index(['in_materials', 'W']).combo
+    jm = s.groupby(['in_materials', 'W']).agg(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum'), scrap_kg=('scrap_kg', 'sum'),
+                                              zero_waste_orders=('clean', 'sum')).reset_index()
+    jm['scrap_pct'] = jm.scrap_kg / jm.in_kg
+    jm['zero_waste_pct'] = jm.zero_waste_orders / jm.orders
+    jm['share_kg'] = jm.in_kg / jm.groupby('in_materials').in_kg.transform('sum')
+    jm['best_plan'] = pd.Series(list(zip(jm.in_materials, jm.W))).map(best_m).fillna('-').values
+    jm['verdict'] = np.select([jm.orders < IDEAL_MIN_ORDERS_MAT, jm.scrap_pct <= overall + 1e-12],
+                              ['Too few orders to judge', 'Ideal'], 'Review')
+    R['id_jumbo_mat'] = jm.sort_values(['in_materials', 'in_kg'], ascending=[True, False])
+
+    b = R['baby'].copy()
+    b['k'] = pd.to_numeric(b.conv_po, errors='coerce')
+    b['kg'] = pd.to_numeric(b.created_qty, errors='coerce').fillna(0)
+    m = b.merge(s[['conv_po', 'W', 'clean', 'in_materials']].assign(k=lambda x: pd.to_numeric(x.conv_po)).drop(columns='conv_po'), on='k', how='inner')
+    m = m[m.width >= SCRAP_WIDTH]
+    bench = m.clean.mean() if len(m) else np.nan
+
+    def main_jumbo(g):
+        sh = g.groupby('W').size().sort_values(ascending=False)
+        return ', '.join(f'{int(w)} ({n / len(g):.0%})' for w, n in sh.head(3).items())
+    g = m.groupby('width')
+    t = g.agg(rolls=('kg', 'size'), kg=('kg', 'sum'), orders=('k', 'nunique'), zero_waste_pct=('clean', 'mean')).reset_index()
+    t['main_jumbo'] = t.width.map(g.apply(main_jumbo, include_groups=False))
+    t['verdict'] = np.select([t.rolls < IDEAL_MIN_ROLLS, t.zero_waste_pct >= bench - 1e-12],
+                             ['Rarely used', 'Ideal'], 'Review')
+    t['materials'] = t.width.map(_top_share(m, 'width', 'material', 'kg'))
+    R['id_baby'] = t.sort_values('kg', ascending=False)
+    gm = m.groupby(['in_materials', 'width'])   # material of the jumbo slit (the baby roll is the same film)
+    tm = gm.agg(rolls=('kg', 'size'), kg=('kg', 'sum'), orders=('k', 'nunique'), zero_waste_pct=('clean', 'mean')).reset_index()
+    tm['main_jumbo'] = pd.Series(list(zip(tm.in_materials, tm.width))).map(gm.apply(main_jumbo, include_groups=False)).values
+    tm['verdict'] = np.select([tm.rolls < IDEAL_MIN_ROLLS_MAT, tm.zero_waste_pct >= bench - 1e-12], ['Rarely used', 'Ideal'], 'Review')
+    R['id_baby_mat'] = tm.sort_values(['in_materials', 'kg'], ascending=[True, False])
+    R['id_plans'] = plans
+    R['id_plans_mat'] = plans_m
+    R['id_materials'] = s.groupby('in_materials').in_kg.sum().sort_values(ascending=False).index.tolist()
+
+    # one row per material: its ideal jumbo widths, ideal baby-roll widths and best zero-waste cut plans
+    def widths(df, col, key):
+        d = df[df.verdict == 'Ideal'].sort_values('in_kg' if 'in_kg' in df else 'kg', ascending=False)
+        return d.groupby(key)[col].apply(lambda x: ', '.join(f'{v:g}' for v in x))
+    top_plans = plans_m.groupby('in_materials').apply(
+        lambda x: '; '.join(f'{w:g} → {c}' for w, c in zip(x.W.head(3), x.combo.head(3))), include_groups=False)
+    used_j = jm.sort_values('in_kg', ascending=False).groupby('in_materials').W.apply(lambda x: ', '.join(f'{v:g}' for v in x))
+    bm = s.groupby('in_materials').agg(orders=('conv_po', 'size'), in_kg=('in_kg', 'sum'), scrap_kg=('scrap_kg', 'sum')).reset_index()
+    bm['scrap_pct'] = bm.scrap_kg / bm.in_kg
+    bm['ideal_jumbo'] = bm.in_materials.map(widths(jm, 'W', 'in_materials')).fillna('— not enough orders')
+    bm['ideal_baby'] = bm.in_materials.map(widths(tm, 'width', 'in_materials')).fillna('— not enough rolls')
+    bm['best_plans'] = bm.in_materials.map(top_plans).fillna('-')
+    bm['jumbo_used'] = bm.in_materials.map(used_j).fillna('-')
+    R['id_by_mat'] = bm.sort_values('in_kg', ascending=False).reset_index(drop=True)
+
+    H = R['H']
+    ij = R['id_jumbo']
+    H.update({'id_overall_pct': overall, 'id_from': s.po_date.min(), 'id_to': s.po_date.max(), 'id_orders': len(s),
+              'id_baby_bench': bench, 'id_jumbo_ideal': ij[ij.verdict == 'Ideal'].W.tolist(),
+              'id_baby_ideal': R['id_baby'][R['id_baby'].verdict == 'Ideal'].width.tolist()})
+    return R
+
+
+# ---------------------------------------------------------------- detailed view for one FG production order
+def po_detail(T, R, po_no):
+    """Every roll issued to one FG production order with its lineage: roll -> parent batch -> jumbo (GRN batch).
+
+    Sources (ERP Excel columns): roll = Batch No / Batch Item Name / Used Material Width MM / Issued Qty This Batch;
+    made by = Slitting Prod Order No; parent = Parent Batch No; jumbo = GRN Batch No (level-0 batch) with its
+    width, item, GRN No, GRN Date and Vendor Name. Several parents/jumbos (e.g. laminates) are joined with ' | '.
+    """
+    f = R['fgi']
+    x = f[pd.to_numeric(f['Production Order No'], errors='coerce') == float(po_no)].copy()
+    if x.empty:
+        return x, {}
+    bat = T['bat']
+    x = x.merge(bat[['bkey', 'parents', 'roots', 'conv_po', 'created_on', 'created_qty']].rename(
+        columns={'created_qty': 'roll_created_kg'}), on='bkey', how='left')
+    by_no = bat.drop_duplicates('Batch No').set_index(bat.drop_duplicates('Batch No')['Batch No'].astype(str))
+    g0 = T['grn']
+
+    def look(ids, table, col, fmt=str):
+        out = []
+        for b in [s.strip() for s in str(ids).split('|') if s.strip() and s.strip() != 'nan']:
+            v = table[col].get(b, np.nan) if b in table.index else np.nan
+            out.append('-' if pd.isna(v) else fmt(v))
+        return ' | '.join(out) if out else '-'
+
+    num = lambda v: f'{v:g}'
+    day = lambda v: pd.Timestamp(v).strftime('%d-%b-%Y')
+    x['parent_width'] = x.parents.map(lambda s: look(s, by_no, 'width', num))
+    x['parent_item'] = x.parents.map(lambda s: look(s, by_no, 'item_name'))
+    x['jumbo_width'] = x.roots.map(lambda s: look(s, g0, 'width', num))
+    x['jumbo_item'] = x.roots.map(lambda s: look(s, g0, 'item_name'))
+    x['jumbo_kg'] = x.roots.map(lambda s: look(s, g0, 'qty', num))
+    x['grn_no'] = x.roots.map(lambda s: look(s, g0, 'grn_no', lambda v: f'{int(v)}'))
+    x['grn_date'] = x.roots.map(lambda s: look(s, g0, 'grn_date', day))
+    x['supplier'] = x.roots.map(lambda s: look(s, g0, 'vendor'))
+    x['made_by'] = pd.to_numeric(x.conv_po, errors='coerce').astype('Int64').astype(str).replace('<NA>', '-')
+    x['extra_mm'] = x.extra_width_mm.clip(lower=0).where(x.inferred_layer != 'Roll narrower than required', 0.0)
+    # required kg = issued kg / issued mm * required mm (kg per mm of roll width x width the job needs)
+    # a roll narrower than required counts at its own width (required kg = issued kg), same as the summarised table
+    x['req_kg'] = x.issued_kg / x.width.where(x.width > 0) * np.minimum(x.required_width, x.width)
+    x['extra_kg_iss'] = x.issued_kg - x.req_kg
+    x = x.sort_values(['layer_no', 'material', 'Batch No']).reset_index(drop=True)
+    h = x.iloc[0]
+    info = {'po_no': int(po_no), 'po_date': h.po_date, 'fg_code': h.fg_code_po, 'fg_name': h.fg_name_po,
+            'po_status': h.po_status_po, 'layers': h.layers, 'structure': h.structure, 'b2b': h.b2b, 'inside_b2b': h.inside_b2b,
+            'req_print': h.calc_L1, 'req_barrier': np.ceil(h.inside_b2b / 10) * 10 + 10 if h.inside_b2b >= MIN_B2B else np.nan,
+            'rolls': len(x), 'issued_kg': x.issued_kg.sum(), 'req_kg': x.req_kg.sum(min_count=1),
+            'extra_kg': x.extra_kg_iss.sum(min_count=1), 'jumbos': len({r for s in x.roots.dropna() for r in str(s).split(' | ')})}
+    return x, info
+
+
+def jumbo_trace(T, jumbo, po_no=None):
+    """Everything cut from one jumbo (GRN batch), as a tree: jumbo -> slitting order -> rolls -> where each roll was issued.
+
+    Rows: one per issue of each roll (Batch No x Production Order No, kg = Issued Qty This Batch), plus a
+    'not issued in this file' row when a roll's made kg (Batch Created Qty; GRN Batch Qty for the jumbo) is larger
+    than what the file shows issued. Descendants = batches whose GRN Batch No is this jumbo, linked by Parent Batch No.
+    Returns (rows, cuts, info); cuts = the slitting/conversion orders in the tree with input width, outputs and trim.
+    """
+    bat, iss, conv, g0 = T['bat'], T['iss'], T['conv'], T['grn']
+    jumbo = str(jumbo).strip()
+    d = bat[bat.roots.astype(str).str.split(' | ', regex=False).map(lambda r: jumbo in r)].copy()
+    d['bno'] = d['Batch No'].astype(str)
+    if jumbo not in set(d.bno):
+        return pd.DataFrame(), pd.DataFrame(), {}
+    kids = {}
+    for b in d.itertuples():
+        for p in str(b.parents).split(' | '):
+            if p and p != 'nan' and p != b.bno:
+                kids.setdefault(p, []).append(b.bkey)
+    rec = d.set_index('bkey')
+    order, seen = [], set()
+
+    def walk(bkey, depth):
+        if bkey in seen:
+            return
+        seen.add(bkey)
+        order.append((bkey, depth))
+        for k in sorted(kids.get(rec.at[bkey, 'bno'], []), key=lambda k: (-(rec.at[k, 'width'] or 0), k)):
+            walk(k, depth + 1)
+
+    for k in d.loc[d.bno == jumbo, 'bkey']:
+        walk(k, 0)
+    for k in d.sort_values('level').bkey:          # rolls whose parent chain is not in the file
+        if k not in seen:
+            walk(k, int(rec.at[k, 'level']) if pd.notna(rec.at[k, 'level']) else 1)
+
+    ci = conv.set_index('conv_po')
+    gi = g0.loc[jumbo] if jumbo in g0.index else None
+    ib = iss[iss.bkey.isin(d.bkey)]
+    ib = {k: v for k, v in ib.groupby('bkey')}
+    this = float(po_no) if po_no is not None else None
+    num = lambda v: f'{v:g}' if pd.notna(v) else '-'
+    rows = []
+    for bkey, depth in order:
+        b = rec.loc[bkey]
+        root = depth == 0 and b.bno == jumbo
+        made = float(gi['qty']) if root and gi is not None else b.created_qty
+        base = {'depth': depth, 'roll': ('\u2003' * 2 * depth) + ('' if depth == 0 else '\u21b3 ') + b.bno,
+                'batch': b.bno, 'width': b.width, 'item': b.item_name,
+                'made_by': f"GRN {int(gi['grn_no'])}" if root and gi is not None and pd.notna(gi['grn_no'])
+                else (str(int(b.conv_po)) if pd.notna(b.conv_po) else '-'),
+                'cut_from': '-' if root else (b.parents or '-'), 'made_kg': made, 'stock_kg': b.current_stock}
+        used = 0.0
+        for r in (ib[bkey].rename(columns={'Production Order No': 'pon'}).itertuples() if bkey in ib else []):
+            p = r.pon
+            is_c = bool(r.is_conv)
+            c = ci.loc[p] if is_c and p in ci.index else None
+            if c is not None:
+                c = c.iloc[0] if isinstance(c, pd.DataFrame) else c
+            rows.append({**base, 'to_order': str(int(p)), 'to_type': f"{c['type']} order" if c is not None else
+                         ('Conversion order' if is_c else 'FG order'),
+                         'to_what': f"cut into {c['out_widths']} mm" if c is not None and pd.notna(c['out_widths']) else r.fg_name,
+                         'issued_kg': r.issued_kg, 'this_po': this is not None and float(p) == this})
+            used += r.issued_kg
+        left = (made if pd.notna(made) else 0) - used
+        if left > 0.05 or bkey not in ib:
+            rows.append({**base, 'to_order': '-', 'to_type': 'Not issued in this file',
+                         'to_what': f"stock {num(b.current_stock)} kg" if pd.notna(b.current_stock) else '-',
+                         'issued_kg': max(left, 0.0), 'this_po': False})
+    rows = pd.DataFrame(rows)
+
+    cps = sorted({float(r) for r in rows.loc[rows.to_type.ne('FG order') & rows.to_order.ne('-'), 'to_order']})
+    cuts = conv[conv.conv_po.isin(cps)][['conv_po', 'type', 'in_batches', 'W', 'out_batches', 'out_widths', 'n_out',
+                                         'in_kg', 'out_kg', 'scrap_mm', 'unaccounted_kg', 'po_status']].copy()
+    cuts['trim_mm'] = cuts.scrap_mm
+    cuts['conv_po'] = cuts.conv_po.astype(int).astype(str)
+    jr = rows[rows.depth.eq(0) & rows.batch.eq(jumbo)]
+    issued = jr.loc[jr.to_order.ne('-'), 'issued_kg'].sum()
+    info = {'jumbo': jumbo, 'width': gi['width'] if gi is not None else d.loc[d.bno == jumbo, 'width'].iloc[0],
+            'item': gi['item_name'] if gi is not None else d.loc[d.bno == jumbo, 'item_name'].iloc[0],
+            'grn_no': gi['grn_no'] if gi is not None else np.nan, 'grn_date': gi['grn_date'] if gi is not None else pd.NaT,
+            'vendor': gi['vendor'] if gi is not None else '-', 'grn_kg': gi['qty'] if gi is not None else np.nan,
+            'issued_kg': issued, 'not_seen_kg': max((gi['qty'] if gi is not None else issued) - issued, 0.0),
+            'rolls': int((d.bno != jumbo).sum()),
+            'fg_orders': int(rows.loc[rows.to_type.eq('FG order'), 'to_order'].nunique())}
+    return rows, cuts, info

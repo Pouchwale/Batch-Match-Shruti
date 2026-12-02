@@ -1,7 +1,12 @@
-streamlit>=1.40
 pandas>=2.2
 numpy>=1.26
 altair>=5.0
 openpyxl>=3.1
 python-calamine>=0.2
 pywin32>=306; sys_platform == "win32"
+ortools>=9.10
+python-dotenv>=1.0
+requests>=2.31
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9

@@ -1,49 +1,60 @@
-"""Jumbo Roll Consumption & Wastage Analysis — upload the ERP batch-lineage Excel and explore the results.
+"""Jumbo Roll Wastage — upload the ERP batch-lineage Excel and see the wastage.
 Run:  .venv\\Scripts\\streamlit run app.py   (or double-click start.bat)
 """
-import hashlib, importlib, os, tempfile
+import gc, hashlib, importlib, pickle, tempfile
 from pathlib import Path
 
 import altair as alt
-import numpy as np
 import pandas as pd
 import streamlit as st
 
 from wastage import engine, excel_report
 
-# A long-running app keeps old module code and old cached results in memory.
 # Reload the calculation modules and key the cache on their content so code changes always take effect.
 engine = importlib.reload(engine)
 excel_report = importlib.reload(excel_report)
+import phase2.config, phase2.live, phase2.inputs, phase2.store, phase2.api, phase2.optimizer, phase2.feedback, phase2.ui  # noqa: E401
+for _m in (phase2.config, phase2.live, phase2.inputs, phase2.store, phase2.api, phase2.optimizer, phase2.feedback, phase2.ui):
+    importlib.reload(_m)
 HERE = Path(__file__).parent
-CODE_VERSION = hashlib.md5(b''.join((HERE / 'wastage' / f).read_bytes() for f in ('engine.py', 'excel_report.py'))).hexdigest()
+CODE_FILES = [HERE / 'wastage' / f for f in ('engine.py', 'excel_report.py')]
+CODE_VERSION = hashlib.md5(b''.join(p.read_bytes() for p in CODE_FILES)).hexdigest()
 SAMPLE = HERE / 'BATCH MATCH TEST 3 (1).xlsx'
+SAMPLE_CACHE = HERE / 'sample_processed.pkl'
 BLUE = '#2a78d6'
 
-st.set_page_config(page_title='Jumbo Roll Wastage Analysis', page_icon='📦', layout='wide')
+st.set_page_config(page_title='Jumbo Roll Wastage', page_icon='📦', layout='wide')
 
 
 # ------------------------------------------------------------------ helpers
-@st.cache_data(show_spinner=False, max_entries=3)
+@st.cache_resource(show_spinner=False, max_entries=2)  # shared, not copied on every click (saves memory)
 def process(data: bytes, code_version: str):
+    code_mtime = max(p.stat().st_mtime for p in CODE_FILES)
+    if (SAMPLE_CACHE.exists() and SAMPLE.exists() and len(data) == SAMPLE.stat().st_size
+            and SAMPLE_CACHE.stat().st_mtime > code_mtime):
+        for attempt in range(2):  # low free RAM can make the load fail transiently: free memory, retry once
+            try:
+                with open(SAMPLE_CACHE, 'rb') as f:
+                    raw, T, R = pickle.load(f)
+                return raw, T, R, []
+            except MemoryError:
+                gc.collect()
+            except Exception:  # corrupt/incompatible cache: rebuild it below
+                break
     raw = engine.load_excel(data)
     miss = engine.missing_columns(raw)
     if miss:
         return raw, None, None, miss
     T, R = engine.run(raw)
-    if 'sc_orders' not in R:
-        T['conv'] = engine.add_scrap(T['conv'], T.get('po'))
-        R = engine.scrap_reports(T, R)
-    if 'fg_excess' not in R:
-        R = engine.fg_excess(raw, R)
     return raw, T, R, []
 
 
 def kg(x): return f'{x:,.0f} kg'
+def mm(x): return f'{x:,.0f} mm'
 def pct(x, d=2): return '—' if x is None or pd.isna(x) else f'{x:.{d}%}'
 
 
-def bar_chart(df, x, y, title, fmt=',.0f', sort='-y', horizontal=False, height=320):
+def bar_chart(df, x, y, title, fmt=',.0f', sort='-y', horizontal=False, height=300):
     enc_x = alt.X(f'{x}:N', sort=sort, title=None)
     enc_y = alt.Y(f'{y}:Q', title=None, axis=alt.Axis(format=fmt, grid=True, gridOpacity=0.3))
     if horizontal:
@@ -54,28 +65,143 @@ def bar_chart(df, x, y, title, fmt=',.0f', sort='-y', horizontal=False, height=3
     st.altair_chart(c, width='stretch')
 
 
-def show(df, cols, fmt=None, height=420, key=None):
-    """Display selected columns with friendly names. cols: {source: label}."""
+def show(df, cols, fmt=None, height=420, key=None, select=False):
+    """Display selected columns with friendly names. cols: {source: label}; fmt: {label: kg|pct|mm|int|date}."""
     d = df[[c for c in cols if c in df.columns]].rename(columns=cols)
     cfg = {}
     for lab, f in (fmt or {}).items():
+        if lab not in d:
+            continue
         if f == 'pct':
             d[lab] = d[lab] * 100
             cfg[lab] = st.column_config.NumberColumn(lab, format='%.2f%%')
-        elif f == 'kg':
-            cfg[lab] = st.column_config.NumberColumn(lab, format='localized')
-        elif f == 'mm':
-            cfg[lab] = st.column_config.NumberColumn(lab, format='localized')
-        elif f == 'int':
+        elif f == 'kg2':
+            cfg[lab] = st.column_config.NumberColumn(lab, format='%.2f')
+        elif f in ('kg', 'mm', 'int'):
             cfg[lab] = st.column_config.NumberColumn(lab, format='localized')
         elif f == 'date':
             cfg[lab] = st.column_config.DateColumn(lab, format='DD-MMM-YYYY')
-    st.dataframe(d, column_config=cfg, hide_index=True, width='stretch', height=height, key=key)
+    sel = {'on_select': 'rerun', 'selection_mode': 'single-row'} if select else {}
+    ev = st.dataframe(d, column_config=cfg, hide_index=True, width='stretch', height=height, key=key, **sel)
     st.download_button('Download this table (CSV)', d.to_csv(index=False).encode('utf-8-sig'),
                        file_name=f'{key or "table"}.csv', mime='text/csv', key=f'dl_{key}')
+    if select:  # positions of the clicked row(s) in df
+        return list(ev.selection.rows) if ev is not None and hasattr(ev, 'selection') else []
 
 
-# ------------------------------------------------------------------ sidebar: input
+
+def po_detail_view(clicked_po, clicked_row=None):
+    """Detailed view of one FG production order: required mm, rolls issued, their parent batch and jumbo (GRN)."""
+    st.divider()
+    st.subheader('Detailed view — one production order')
+    pos = R['ly_po_mat'].po_no.drop_duplicates().tolist()
+    st.session_state.setdefault('po_pick', None)
+    if clicked_po is not None and clicked_po != st.session_state.get('_po_clicked'):  # a new row click wins
+        st.session_state['po_pick'] = clicked_po
+    st.session_state['_po_clicked'] = clicked_po
+    po = st.selectbox('PO number (click a row above, or type / pick here)', pos, key='po_pick',
+                      placeholder='Select a PO number')
+    if not po:
+        return
+    x, info = engine.po_detail(T, R, po)
+    if x.empty:
+        st.warning(f'No roll issues found for PO {po}.')
+        return
+    n = lambda v: '-' if pd.isna(v) else f'{v:g}'
+    st.markdown(f"**PO {info['po_no']}** · {info['fg_name']} ({info['fg_code']}) · "
+                f"{pd.Timestamp(info['po_date']):%d-%b-%Y} · {info['po_status']} · {n(info['layers'])} layers · {info['structure'] or ''}")
+    c = st.columns(4)
+    c[0].metric('B2B (mm)', n(info['b2b']))
+    c[1].metric('Inside B2B (mm)', n(info['inside_b2b']))
+    c[2].metric('Required — printing (mm)', n(info['req_print']))
+    c[3].metric('Required — barrier/sealant (mm)', n(info['req_barrier']))
+    k2 = lambda v: '-' if pd.isna(v) else f'{v:,.2f} kg'
+    c = st.columns(4)
+    c[0].metric('Rolls issued', f"{info['rolls']:,}")
+    c[1].metric('Issued kg', k2(info['issued_kg']))
+    c[2].metric('Required kg', k2(info['req_kg']))
+    c[3].metric('Extra kg issued', k2(info['extra_kg']),
+                f"{info['extra_kg'] / info['issued_kg']:.1%} of issued" if info['issued_kg'] and pd.notna(info['extra_kg']) else None,
+                delta_color='off')
+    st.caption(f"Jumbo rolls (GRN) behind these rolls: {info['jumbos']:,}. "
+               'Required kg = Issued kg ÷ Issued width (mm) × Required width (mm). '
+               'Extra kg issued = Issued kg − Required kg. A roll narrower than required counts at its own width (Required kg = Issued kg, extra 0). '
+               'Blank when the required width is not known (B2B missing or a dummy value).')
+    # which summary row each roll belongs to (summary = one row per PO + layer + material)
+    x = x.copy()
+    x['summary_row'] = x.layer_label.astype(str) + ' · ' + x.material.astype(str)
+    sel = None
+    if clicked_row is not None and str(clicked_row[0]) == str(po):
+        sel = f'{clicked_row[1]} · {clicked_row[2]}'
+        x['summary_row'] = x.summary_row.where(x.summary_row != sel, '★ ' + x.summary_row)
+    rs = x.groupby('summary_row', sort=False).agg(rolls=('Batch No', 'size'), req=('required_width', lambda v: ', '.join(sorted({f'{w:g}' for w in v.dropna()})) or '-'),
+                                                  iss=('width', lambda v: ', '.join(sorted({f'{w:g}' for w in v.dropna()}))),
+                                                  extra_mm=('extra_mm', 'sum'), issued_kg=('issued_kg', 'sum'),
+                                                  req_kg=('req_kg', lambda v: v.sum(min_count=1)), extra_kg=('extra_kg_iss', lambda v: v.sum(min_count=1))).reset_index()
+    st.markdown('###### This PO in the summarised table (one row per layer + material)')
+    st.caption('The summarised table splits a PO into one row per layer and material; the roll table below lists every roll of the PO. '
+               + (f'★ = the row you clicked ({sel}). ' if sel else '') + 'Totals here equal the summarised table.')
+    show(rs, {'summary_row': 'Summary row (layer · material)', 'rolls': 'Roll issues', 'req': 'Required width (mm)',
+              'iss': 'Issued width (mm)', 'extra_mm': 'Extra mm', 'issued_kg': 'Issued kg', 'req_kg': 'Required kg', 'extra_kg': 'Extra kg issued'},
+         {'Extra mm': 'mm', 'Issued kg': 'kg2', 'Required kg': 'kg2', 'Extra kg issued': 'kg2'}, height=min(80 + 35 * len(rs), 260), key=f'po_rs_{po}')
+    if sel and st.checkbox('Show only the rolls of the clicked row (★)', key=f'po_only_{po}'):
+        x = x[x.summary_row.str.startswith('★')]
+    st.caption('Required mm: printing = CEILING(B2B,10); barrier/sealant = CEILING(Inside B2B,10) + 10 '
+               f'(blank when the B2B value is missing or below {engine.MIN_B2B} mm). '
+               'Lineage: roll issued → parent batch (Parent Batch No) → jumbo roll received on the GRN (GRN Batch No). '
+               'A roll made from several jumbos (e.g. a laminate) lists all of them, separated by " | ".')
+    show(x, {'summary_row': 'Summary row', 'Batch No': 'Roll batch (issued)', 'item_name': 'Roll item', 'layer_label': 'Layer', 'layer_in_structure': 'Layer in Structure',
+             'width': 'Roll width (mm)', 'required_width': 'Required (mm)', 'extra_mm': 'Extra (mm)',
+             'issued_kg': 'Issued kg', 'req_kg': 'Required kg', 'extra_kg_iss': 'Extra kg issued',
+             'created_on': 'Roll created on', 'made_by': 'Made by slitting order',
+             'parents': 'Parent batch', 'parent_width': 'Parent width (mm)', 'parent_item': 'Parent item',
+             'roots': 'Jumbo batch (GRN)', 'jumbo_width': 'Jumbo width (mm)', 'jumbo_item': 'Jumbo item',
+             'jumbo_kg': 'Jumbo kg (GRN)', 'grn_no': 'GRN No', 'grn_date': 'GRN date', 'supplier': 'Supplier'},
+         {'Issued kg': 'kg2', 'Required kg': 'kg2', 'Extra kg issued': 'kg2', 'Roll created on': 'date',
+          'Extra (mm)': 'mm'}, height=380, key=f'po_detail_{po}')
+    jumbo_trace_view(x, po)
+
+
+def jumbo_trace_view(x, po):
+    """Where the rest of each jumbo used by this PO went: every roll cut from it and the order each roll was issued to."""
+    js = list(dict.fromkeys(j.strip() for s in x.roots.dropna() for j in str(s).split('|') if j.strip() not in ('', 'nan')))
+    if not js:
+        return
+    st.markdown('##### Where the rest of the jumbo went')
+    j = st.selectbox('Jumbo batch (GRN) used by this PO', js, key=f'jt_pick_{po}')
+    rows, cuts, info = engine.jumbo_trace(T, j, po)
+    if rows.empty:
+        st.info(f'Jumbo {j} is not in the file as a batch.')
+        return
+    n = lambda v: '-' if pd.isna(v) else f'{v:g}'
+    gd = f"{pd.Timestamp(info['grn_date']):%d-%b-%Y}" if pd.notna(info['grn_date']) else '-'
+    st.markdown(f"**{info['jumbo']}** · {info['item']} · GRN {n(info['grn_no'])} dated {gd} · {info['vendor']}")
+    c = st.columns(5)
+    c[0].metric('Jumbo width (mm)', n(info['width']))
+    c[1].metric('Jumbo kg (GRN)', kg(info['grn_kg']))
+    c[2].metric('Issued in this file', kg(info['issued_kg']))
+    c[3].metric('Rolls cut from it', f"{info['rolls']:,}")
+    c[4].metric('FG orders it reached', f"{info['fg_orders']:,}")
+    if info['not_seen_kg'] > 0.05:
+        st.caption(f"{kg(info['not_seen_kg'])} of the GRN quantity is not issued anywhere in this file. It was either issued "
+                   'to orders outside this export, or is still in stock (see the "Not issued in this file" rows).')
+    st.caption('Each roll is indented under the batch it was cut from (Parent Batch No). One row per order the roll was '
+               'issued to (Issued Qty This Batch). ★ = the PO you selected above. Slitting rows show the widths the roll was cut into.')
+    v = rows.copy()
+    v['roll'] = v.roll.where(~v.this_po.astype(bool), v.roll + '  ★')
+    show(v, {'roll': 'Roll (cut from the row above)', 'width': 'Width (mm)', 'item': 'Item',
+             'made_by': 'Made by (order / GRN)', 'made_kg': 'Made kg', 'to_order': 'Issued to order',
+             'to_type': 'Order type', 'to_what': 'FG item / cut into', 'issued_kg': 'Issued kg'},
+         {'Made kg': 'kg', 'Issued kg': 'kg'}, height=min(80 + 35 * len(v), 520), key=f'jt_{po}_{j}')
+    if not cuts.empty:
+        st.markdown('###### Slitting orders on this jumbo')
+        show(cuts, {'conv_po': 'Slitting order', 'in_batches': 'Input batch', 'W': 'Input width (mm)',
+                    'out_widths': 'Cut into (mm)', 'out_batches': 'Output batches', 'trim_mm': 'Trim left over (mm)',
+                    'in_kg': 'Input kg', 'out_kg': 'Output kg', 'po_status': 'Status'},
+             {'Input kg': 'kg', 'Output kg': 'kg', 'Trim left over (mm)': 'mm'}, height=min(80 + 35 * len(cuts), 300),
+             key=f'jtc_{po}_{j}')
+
+# ------------------------------------------------------------------ input
 st.sidebar.title('📦 Jumbo Roll Wastage')
 up = st.sidebar.file_uploader('Upload ERP batch-lineage Excel (.xlsx)', type=['xlsx'])
 use_sample = False
@@ -86,28 +212,22 @@ if up is not None:
 elif use_sample:
     data, src_name = SAMPLE.read_bytes(), SAMPLE.name
 else:
-    st.title('Jumbo Roll Consumption & Wastage Analysis')
+    st.title('Jumbo Roll Wastage')
     st.info('Upload the ERP batch-lineage export (same layout as "BATCH MATCH TEST 3.xlsx") in the sidebar to start.')
     st.stop()
 
-with st.spinner(f'Analysing {src_name} … (≈20 s for 50k rows; cached afterwards)'):
+with st.spinner(f'Analysing {src_name} … (about 30 s, cached afterwards)'):
     raw, T, R, missing = process(data, CODE_VERSION)
-    if R is not None and ('sc_orders' not in R or 'fg_excess' not in R):  # stale result from older code: recompute once
-        st.cache_data.clear()
+    if R is not None and 'excl_rows' not in R['H']:  # result from older code: recompute once
+        process.clear()
         raw, T, R, missing = process(data, CODE_VERSION)
-    if R is not None:
-        if 'sc_orders' not in R:
-            T['conv'] = engine.add_scrap(T['conv'], T.get('po'))
-            R = engine.scrap_reports(T, R)
-        if 'fg_excess' not in R:
-            R = engine.fg_excess(raw, R)
 
-st.sidebar.success(f'{src_name}\n\n{len(raw):,} rows × {raw.shape[1]} columns')
-st.sidebar.markdown('**Rules applied (fixed)**\n'
-                    '- Usable baby roll: 200 – 1300 mm\n'
-                    '- Layer 1 = CEILING(B2B, 10)\n'
-                    '- Layer 2 = Layer 3 = CEILING(Inside B2B, 10) + 10\n'
-                    '- Width (mm) and quantity (kg) never mixed')
+st.sidebar.success(f'{src_name}\n\n{len(raw):,} rows')
+st.sidebar.markdown('**Rules**\n'
+                    '- Any leftover strip = waste; baby roll **< 200 mm** = waste\n'
+                    '- Printing layer = B2B rounded up to 10\n'
+                    '- Barrier / sealant layer = Inside B2B rounded up to 10, + 10\n'
+                    f"- Left out: **{', '.join(engine.EXCLUDE_MATERIALS)}**")
 
 if missing:
     st.error('The file is missing columns the analysis needs. Nothing was calculated.')
@@ -116,384 +236,209 @@ if missing:
     st.stop()
 
 H = R['H']
-conv, bat, iss = T['conv'], T['bat'], T['iss']
-fgi = R['fgi']
-l1 = fgi[fgi.inferred_layer == 'L1']
-fg_extra = float((l1.issued_kg * l1.extra_width_mm / l1.width).sum() / l1.issued_kg.sum()) if len(l1) else np.nan
-recon = conv[conv.kg_reconcilable]
-loss_kg = recon.unaccounted_kg.clip(lower=0).sum()
-w_waste = (H['w_lt200'] + H['w_rem_unusable']) / H['w_total'] if H['w_total'] else np.nan
+STAGE1_RULE = ('**Stage 1 — slitting waste.** Jumbo width − baby-roll widths = leftover strip. **Any leftover strip is waste**, whatever its width; '
+               'a baby roll **below 200 mm** is also waste. '
+               'Waste kg = input kg × waste width ÷ jumbo width. Example: 970 → 450 + 450 leaves 70 mm → 7.2% waste.')
+STAGE2_RULE = ('**Stage 2 — roll wider than the layer needs.** Printing layer = B2B rounded up to the next 10 mm; '
+               'barrier and sealant layers = Inside B2B rounded up to the next 10 mm, + 10 mm. Only RMPO items count. Layer from the Excel: **Used In Layer** when filled, '
+               'otherwise the roll film found in the FG **Structure** column (layer 1 = outermost = printing; layer 2 and below = barrier/sealant; '
+               'a laminate such as METPET + LDPE takes the outermost layer it covers). '
+               'Issued kg = **Issued Qty This Batch** from the Excel. Per roll issue: required kg = issued kg × required width ÷ issued width '
+               '(issued kg if the roll is narrower); extra kg = issued kg − required kg. Extra % = Σ extra kg ÷ Σ issued kg. Where Inside B2B is blank or '
+               f'below {engine.MIN_B2B} mm (e.g. the dummy value 1), it is taken as **B2B − {engine.INSIDE_GAP} mm**. '
+               f'A B2B below {engine.MIN_B2B} mm is treated as missing.')
 
-st.title('Jumbo Roll Consumption & Wastage Analysis')
-tabs = st.tabs(['Overview', 'Wastage detail', 'Data check', 'Receipts & issues', 'Baby rolls', 'Slitting orders', 'Wastage',
-                'Comparisons', 'FG layer check', 'Planner', 'Download report'])
-SC = R['sc_orders']
-RULE_TXT = ('**Scrap rule:** jumbo width − sum of baby-roll widths = leftover strip. A strip **below 200 mm** cannot be used → scrap. '
-            'Any baby roll **below 200 mm** → scrap. A strip of 200 mm or more is a reusable remnant (not scrap). '
-            'Scrap kg = input kg × scrap width ÷ jumbo width (all lanes of a jumbo have the same length and thickness). '
-            'Example: 970 → 450 + 450 leaves 70 mm → 70/970 = 7.2% of that jumbo is scrap.\n\n'
-            '**Extra issue:** if a slitting order needs x kg (Prod Order Planned Qty) and x + y kg of jumbo was issued, '
-            'y is waste. Extra that was turned into baby rolls is output, not waste: extra = issued − MAX(required, baby rolls made). '
-            'The width rule is applied only to the required part, so nothing is counted twice.')
+st.title('Jumbo Roll Wastage')
+tabs = st.tabs(['Summary', 'Slitting waste', 'Layer width', 'Ideal sizes', 'Download report',
+                'Phase 2 — Purchase plan'])
 
-# ================================================================== Overview
+# ================================================================== Summary
 with tabs[0]:
-    st.subheader('Material flow')
-    c = st.columns(4)
-    c[0].metric('Film jumbos received', kg(H['grn_film_kg']), f"{H['grn_film_batches']:,} batches", delta_color='off')
-    c[1].metric('Jumbos issued', kg(H['jumbo_issued_kg']), f"{kg(H['jumbo_issued_conv_kg'])} to slitting", delta_color='off')
-    c[2].metric('Jumbo stock not issued', kg(H['jumbo_stock_kg']))
-    c[3].metric('Baby rolls produced', kg(H['baby_kg']), f"{H['baby_rolls']:,} rolls", delta_color='off')
-
-    st.subheader('Wastage — width rule + extra issue (all slitting orders)')
-    c = st.columns(5)
-    c[0].metric('Slitting input', kg(H['sc_in_kg']), f"{H['sc_orders']:,} orders", delta_color='off')
-    c[1].metric('Total waste', kg(H['sc_kg']), f"{H['sc_orders_with_scrap']:,} orders create waste", delta_color='off')
-    c[2].metric('Wastage %', pct(H['sc_pct']))
-    c[3].metric('Material utilization', pct(H['sc_usable_kg'] / H['sc_in_kg']), kg(H['sc_usable_kg']) + ' usable', delta_color='off')
-    c[4].metric('Reusable remnant (≥200 mm)', kg(H['sc_reusable_kg']), pct(H['sc_reusable_kg'] / H['sc_in_kg']), delta_color='off')
-    c = st.columns(5)
-    c[0].metric('Leftover strips <200 mm', kg(H['sc_strip_kg']), pct(H['sc_strip_kg'] / H['sc_in_kg']), delta_color='off')
-    c[1].metric('Baby rolls <200 mm', kg(H['sc_narrow_kg']), pct(H['sc_narrow_kg'] / H['sc_in_kg']), delta_color='off')
-    c[2].metric('Extra material issued', kg(H['sc_excess_kg']), f"{pct(H['sc_excess_kg'] / H['sc_in_kg'])} · {H['sc_excess_orders']:,} orders", delta_color='off')
-    c[3].metric('Waste from inferred cut plans', kg(H['sc_inferred_kg']), 'less certain', delta_color='off')
-    c[4].metric('Orders not covered', f"{H['sc_excluded_orders']:,}", kg(H['sc_excluded_kg']) + ' (lamination)', delta_color='off')
-    st.info(RULE_TXT)
-
-    flow = pd.DataFrame({'Stage': ['Received', 'Issued to slitting', 'Direct to FG', 'Jumbo stock', 'Baby rolls made'],
-                         'KG': [H['grn_film_kg'], H['jumbo_issued_conv_kg'], H['jumbo_issued_kg'] - H['jumbo_issued_conv_kg'],
-                                H['jumbo_stock_kg'], H['baby_kg']]})
-    a, b = st.columns([3, 2])
+    a, b = st.columns(2, gap='large')
     with a:
-        bar_chart(flow, 'Stage', 'KG', 'Material flow (kg)', sort=None)
+        st.subheader('Stage 1 — Slitting waste')
+        st.caption('Jumbo rolls in vs baby rolls made')
+        c = st.columns(2)
+        c[0].metric('Wastage %', pct(H['sc_pct']))
+        c[1].metric('Waste', kg(H['sc_kg']), f"of {kg(H['sc_in_kg'])} jumbo input", delta_color='off')
+        c = st.columns(2)
+        c[0].metric('Leftover strips', kg(H['sc_strip_kg']))
+        c[1].metric('Baby rolls < 200 mm', kg(H['sc_narrow_kg']))
+        st.caption(f"{H['sc_orders']:,} slitting orders · {H['sc_orders_with_scrap']:,} create waste")
     with b:
-        sw = R['sc_width'][R['sc_width'].in_kg > H['sc_in_kg'] * 0.002].assign(Jumbo=lambda d: d.W.astype(int).astype(str))
-        bar_chart(sw, 'Jumbo', 'scrap_pct', 'Wastage % by jumbo width', fmt='.1%')
+        st.subheader('Stage 2 — Roll wider than the layer needs')
+        st.caption('Baby roll issued vs width the layer needs (FG orders)')
+        c = st.columns(2)
+        c[0].metric('Extra width %', pct(H['ly_pct']))
+        c[1].metric('Extra width', kg(H['ly_extra_kg']), f"of {kg(H['ly_kg'])} issued to FG orders", delta_color='off')
+        lay = R['ly_layer'].set_index('inferred_layer')
+        c = st.columns(2)
+        for i, name in enumerate(engine.LAYER_OK):
+            if name in lay.index:
+                c[i].metric(name, kg(lay.loc[name, 'extra_kg']), pct(lay.loc[name, 'extra_pct']) + ' of its kg', delta_color='off')
+        st.caption(f"{H['ly_lines']:,} roll issues with the layer identified · {H['ly_exact_lines']:,} exactly the right width · "
+                   f"{H['ly_narrow_lines']:,} narrower than the rule (0 extra; {H['ly_narrow_b']:,} of them barrier/sealant)")
+    st.info('The two figures are measured on different totals (jumbo input vs film issued to FG orders), so they are shown side by side, not added.')
+    a, b = st.columns(2, gap='large')
+    with a:
+        bar_chart(R['sc_month'], 'po_month', 'scrap_pct', 'Slitting wastage % by month', fmt='.1%', sort=None)
+    with b:
+        bar_chart(R['ly_month'], 'po_month', 'extra_pct', 'Extra width % by month', fmt='.1%', sort=None)
+    st.markdown(STAGE1_RULE)
+    st.markdown(STAGE2_RULE)
 
-# ================================================================== Scrap (width rule)
+# ================================================================== Slitting waste
 with tabs[1]:
-    st.subheader('Wastage detail — strips <200 mm + rolls <200 mm + extra issue')
-    st.info(RULE_TXT)
-    c = st.columns(4)
-    c[0].metric('Total waste', kg(H['sc_kg'])); c[1].metric('Wastage %', pct(H['sc_pct']))
-    c[2].metric('Usable', kg(H['sc_usable_kg'])); c[3].metric('Reusable remnant', kg(H['sc_reusable_kg']))
-    st.markdown('**How certain is the cut plan?**')
-    show(R['sc_cert'], {'certainty': 'Cut plan', 'orders': 'Orders', 'in_kg': 'Input kg', 'scrap_strip_kg': 'Strip scrap kg',
-                        'scrap_narrow_kg': 'Narrow-roll scrap kg', 'excess_kg': 'Extra issue kg', 'scrap_kg': 'Total waste kg', 'scrap_pct': 'Wastage %', 'reusable_kg': 'Remnant ≥200 kg'},
-         {'Input kg': 'kg', 'Strip scrap kg': 'kg', 'Narrow-roll scrap kg': 'kg', 'Extra issue kg': 'kg', 'Total waste kg': 'kg', 'Wastage %': 'pct', 'Remnant ≥200 kg': 'kg'},
-         height=200, key='sc_certainty')
-    st.caption('Exact = all baby rolls fit one jumbo width or repeat evenly. Inferred = rolls from several jumbos could not be split with '
-               'certainty, so the cut plan was reconstructed. Invalid = booked widths exceed the jumbo; only rolls <200 mm counted.')
-    view = st.radio('Break down by', ['Jumbo width', 'Material', 'Jumbo item', 'Month', 'Slitting combination', 'Order', 'FG orders — extra issue'], horizontal=True)
-    sc_cols = {'orders': 'Orders', 'orders_with_scrap': 'Orders with waste', 'in_kg': 'Input kg', 'scrap_strip_kg': 'Strip scrap kg',
-               'scrap_narrow_kg': 'Narrow-roll scrap kg', 'excess_kg': 'Extra issue kg', 'scrap_kg': 'Total waste kg', 'scrap_pct': 'Wastage %', 'usable_kg': 'Usable kg',
-               'reusable_kg': 'Remnant ≥200 kg'}
-    sc_fmt = {'Input kg': 'kg', 'Strip scrap kg': 'kg', 'Narrow-roll scrap kg': 'kg', 'Extra issue kg': 'kg', 'Total waste kg': 'kg', 'Wastage %': 'pct',
-              'Usable kg': 'kg', 'Remnant ≥200 kg': 'kg', 'Jumbo W (mm)': 'mm'}
-    if view == 'Jumbo width':
-        show(R['sc_width'], {'W': 'Jumbo W (mm)', **sc_cols}, sc_fmt, key='sc_by_width')
-        d = R['sc_width'].head(15).assign(Jumbo=lambda x: x.W.astype(int).astype(str))
-        bar_chart(d, 'Jumbo', 'scrap_kg', 'Waste kg — top 15 jumbo widths')
-    elif view == 'Material':
-        show(R['sc_mat'], {'in_materials': 'Material', **sc_cols}, sc_fmt, key='sc_by_material')
-        bar_chart(R['sc_mat'].head(12), 'in_materials', 'scrap_kg', 'Waste kg by material', horizontal=True, height=380)
-    elif view == 'Jumbo item':
-        it = R['sc_item'].copy()
-        nm = bat.drop_duplicates('Batch Item Code').set_index('Batch Item Code')['item_name']
-        it['name'] = it['in_items'].map(lambda x: ' | '.join(nm.get(i.strip(), '') for i in str(x).split('|')))
-        show(it, {'in_items': 'Jumbo item', 'name': 'Item name', **sc_cols}, sc_fmt, key='sc_by_item')
-    elif view == 'Month':
-        show(R['sc_month'], {'po_month': 'Month', **sc_cols}, sc_fmt, key='sc_by_month')
-        bar_chart(R['sc_month'], 'po_month', 'scrap_pct', 'Wastage % by month (slitting order date)', fmt='.1%', sort=None)
+    st.markdown(STAGE1_RULE)
+    view = st.radio('Show by', ['Material', 'Slitting combination', 'Order'], horizontal=True, key='v1')
+    cols = {'orders': 'Orders', 'orders_with_scrap': 'Orders with waste', 'in_kg': 'Input kg', 'scrap_strip_kg': 'Leftover strips kg',
+            'scrap_narrow_kg': 'Rolls <200 kg', 'scrap_kg': 'Total waste kg', 'scrap_pct': 'Wastage %'}
+    fmt = {'Input kg': 'kg', 'Leftover strips kg': 'kg', 'Rolls <200 kg': 'kg', 'Total waste kg': 'kg', 'Wastage %': 'pct', 'Jumbo width (mm)': 'mm'}
+    if view == 'Material':
+        st.caption('Widths in mm are per jumbo roll, averaged over all jumbos of that material. '
+                   'Waste % of width = waste width ÷ jumbo width (the kg-based Wastage % is on the Summary tab).')
+        bar_chart(R['sc_mat'].sort_values('waste_mm', ascending=False).head(12), 'in_materials', 'waste_mm',
+                  'Waste per jumbo (mm) by material', fmt=',.1f', horizontal=True, height=360)
+        show(R['sc_mat'], {'in_materials': 'Material', 'orders': 'Orders', 'orders_with_scrap': 'Orders with waste', 'jumbos': 'Jumbos slit',
+                           'jumbo_widths': 'Jumbo widths used (mm)', 'avg_jumbo_mm': 'Avg jumbo width (mm)',
+                           'strip_mm': 'Leftover strips (mm)', 'narrow_mm': 'Rolls <200 (mm)', 'waste_mm': 'Total waste (mm)',
+                           'waste_pct_w': 'Waste % of width'},
+             {'Orders': 'int', 'Orders with waste': 'int', 'Jumbos slit': 'int', 'Avg jumbo width (mm)': 'mm', 'Leftover strips (mm)': 'mm',
+              'Rolls <200 (mm)': 'mm', 'Total waste (mm)': 'mm', 'Waste % of width': 'pct'}, key='s1_material')
     elif view == 'Slitting combination':
-        st.caption('Combinations that create scrap, worst first. Pattern = baby-roll widths cut from one jumbo width.')
-        show(R['sc_combo'], {'W': 'Jumbo W (mm)', 'combo': 'Combination per jumbo', **sc_cols}, sc_fmt, key='sc_by_combo')
-    elif view == 'FG orders — extra issue':
-        st.caption(f"Pouch (FG) orders have no required-kg figure in the file: Prod Order Planned Qty is in pouches, and Line Planned Qty "
-                   f"equals the issued kg on {H['fg_line_eq_issue_share']:.1%} of lines. Extra issue over Line Planned Qty: "
-                   f"{kg(H['fg_excess_kg'])} on {H['fg_excess_lines']} of {H['fg_lines']:,} lines. Shown here only — not in the slitting wastage %.")
-        fe = R['fg_excess'][R['fg_excess'].excess_kg > 0.001]
-        show(fe, {'Production Order No': 'FG order', 'WO Line No': 'WO line', 'fg_code': 'FG item', 'fg_name': 'FG item name',
-                  'material': 'Material', 'planned_kg': 'Line planned kg', 'issued_kg': 'Issued kg', 'excess_kg': 'Extra issue kg', 'batches': 'Batches'},
-             {'Line planned kg': 'kg', 'Issued kg': 'kg', 'Extra issue kg': 'kg'}, key='fg_excess')
+        st.caption('Cut plans that leave waste, worst first. Combination = baby-roll widths cut from one jumbo width.')
+        st.caption('Waste in mm is per jumbo roll (average when the order slit several jumbos side by side).')
+        show(R['sc_combo'], {'W': 'Jumbo width (mm)', 'combo': 'Combination per jumbo', 'materials': 'Material',
+                             'strip_mm': 'Leftover strip (mm)', 'narrow_mm': 'Baby rolls <200 (mm)', 'waste_mm': 'Total waste (mm)',
+                             'waste_pct_w': 'Waste % of width', 'orders': 'Orders', 'in_kg': 'Input kg', 'scrap_kg': 'Total waste kg'},
+             {'Jumbo width (mm)': 'mm', 'Leftover strip (mm)': 'mm', 'Baby rolls <200 (mm)': 'mm', 'Total waste (mm)': 'mm',
+              'Waste % of width': 'pct', 'Orders': 'int', 'Input kg': 'kg', 'Total waste kg': 'kg'}, key='s1_combo')
     else:
-        o = SC.copy()
-        show(o, {'conv_po': 'Slitting PO', 'po_date': 'Date', 'in_batches': 'Jumbo batch(es)', 'in_materials': 'Material', 'W': 'Jumbo W (mm)',
-                 'out_widths': 'Baby-roll widths', 'pattern': 'Cut plan per jumbo', 'remaining_per_set': 'Leftover per jumbo (mm)',
-                 'certainty': 'Cut plan', 'planned_kg': 'Required kg', 'in_kg': 'Input kg', 'out_kg': 'Baby rolls made kg',
-                 'excess_kg': 'Extra issue kg', 'scrap_mm': 'Scrap width (mm)', 'scrap_strip_kg': 'Strip scrap kg',
-                 'scrap_narrow_kg': 'Narrow-roll scrap kg', 'scrap_kg': 'Total waste kg', 'scrap_pct': 'Wastage %', 'out_batches': 'Baby-roll batches'},
-             {**sc_fmt, 'Date': 'date', 'Scrap width (mm)': 'mm', 'Required kg': 'kg', 'Baby rolls made kg': 'kg'}, key='sc_orders')
+        st.caption('Orders that create waste, worst first. "Sets" = jumbos slit side by side when more rolls were made than fit one width.')
+        show(R['sc_orders'], {'conv_po': 'Slitting order', 'po_date': 'Date', 'in_batches': 'Jumbo batch(es)', 'in_materials': 'Material',
+                              'W': 'Jumbo width (mm)', 'out_widths': 'Baby-roll widths', 'pattern': 'Cut plan per jumbo', 'sets': 'Sets',
+                              'remaining_per_set': 'Leftover per jumbo (mm)', 'certainty': 'Cut plan', 'in_kg': 'Input kg',
+                              'out_kg': 'Baby rolls made kg', 'scrap_strip_kg': 'Leftover strips kg', 'scrap_narrow_kg': 'Rolls <200 kg',
+                              'scrap_kg': 'Total waste kg', 'scrap_pct': 'Wastage %'},
+             {**fmt, 'Date': 'date', 'Baby rolls made kg': 'kg'}, key='s1_orders')
+    with st.expander('How certain is the cut plan?'):
+        show(R['sc_cert'], {'certainty': 'Cut plan', **cols}, fmt, height=200, key='s1_cert')
+        st.caption('Exact = baby rolls fit one jumbo width or repeat evenly. Inferred = rolls from several jumbos could not be split with '
+                   'certainty, so the cut plan was reconstructed. Invalid = booked widths add up to more than the jumbo; only rolls <200 mm counted.')
 
-# ================================================================== Data check
+# ================================================================== Layer width
 with tabs[2]:
-    st.subheader('Column check')
-    st.success(f'All {len(engine.REQUIRED_COLUMNS)} required columns found.')
-    prof = pd.DataFrame({'Column': raw.columns,
-                         'Filled': [int(raw[c].notna().sum()) for c in raw.columns],
-                         'Unique': [int(raw[c].nunique()) for c in raw.columns],
-                         'Sample values': [', '.join(map(str, raw[c].dropna().unique()[:4]))[:120] for c in raw.columns]})
-    prof['Filled %'] = prof.Filled / len(raw)
-    prof['Used by analysis'] = np.where(prof.Column.isin(engine.REQUIRED_COLUMNS), 'Yes', '')
-    show(prof, {'Column': 'Column', 'Used by analysis': 'Used', 'Filled': 'Filled rows', 'Filled %': 'Filled %',
-                'Unique': 'Unique values', 'Sample values': 'Sample values'}, {'Filled %': 'pct', 'Filled rows': 'int'}, key='column_profile')
-    st.subheader('Record types identified')
-    rt = raw.groupby(['Batch Level', 'Batch Type', 'Utilization Type'], dropna=False).size().reset_index(name='Rows')
-    st.dataframe(rt, hide_index=True, width='stretch')
-    st.caption('Level 0 = jumbo GRN batch · Level 1/2 = rolls slit or laminated from it. Rows repeat per order × BOM line × parent, '
-               f'so {len(raw):,} rows reduce to {len(bat):,} unique batches and {len(iss):,} batch-to-order issues.')
-    st.subheader('Data-quality problems')
-    dq = excel_report.data_quality_table(T, R, raw)
-    st.dataframe(dq, hide_index=True, width='stretch', height=600,
-                 column_config={'Problem': st.column_config.TextColumn(width='large'), 'Handling': st.column_config.TextColumn(width='large')})
-
-# ================================================================== Receipts & issues
-with tabs[3]:
-    st.subheader('Report 1 — Raw material (jumbo) receipts')
-    show(R['r1'], {'Batch Item Code': 'RMPO item', 'item_name': 'Description', 'jumbo_width_mm': 'Jumbo width (mm)', 'grn_kg': 'GRN kg',
-                   'n_batches': 'Batches', 'first_grn': 'First GRN', 'last_grn': 'Last GRN', 'suppliers': 'Supplier(s)',
-                   'current_stock_kg': 'Stock kg'},
-         {'GRN kg': 'kg', 'Stock kg': 'kg', 'Jumbo width (mm)': 'mm', 'First GRN': 'date', 'Last GRN': 'date'}, key='r1_receipts')
-    st.subheader('Report 2 — Jumbo consumption')
-    show(R['r2'], {'Batch Item Code': 'Item', 'item_name': 'Description', 'jumbo_width_mm': 'Jumbo width (mm)', 'issued_kg': 'Issued kg',
-                   'issued_to_conv_kg': 'To slitting kg', 'issued_direct_kg': 'Direct kg', 'n_batches': 'Batches', 'n_orders': 'Orders',
-                   'production_orders': 'Production orders', 'first_issue': 'First issue', 'last_issue': 'Last issue'},
-         {'Issued kg': 'kg', 'To slitting kg': 'kg', 'Direct kg': 'kg', 'Jumbo width (mm)': 'mm', 'First issue': 'date', 'Last issue': 'date'},
-         key='r2_consumption')
-
-# ================================================================== Baby rolls
-with tabs[4]:
-    st.subheader('Report 3 — Baby-roll production')
-    show(R['r3'], {'Batch Item Code': 'Item', 'item_name': 'Item name', 'baby_width_mm': 'Width (mm)', 'roll_class': 'Class',
-                   'produced_kg': 'Produced kg', 'n_batches': 'Batches', 'stock_kg': 'Stock kg', 'fg_orders': 'FG orders',
-                   'common_L1': 'Layer 1 (mm)', 'common_L2': 'Layer 2 (mm)', 'common_L3': 'Layer 3 (mm)',
-                   'pct_roll_ge_required': 'Roll ≥ required', 'median_extra_mm': 'Median extra (mm)'},
-         {'Produced kg': 'kg', 'Stock kg': 'kg', 'Width (mm)': 'mm', 'Layer 1 (mm)': 'mm', 'Layer 2 (mm)': 'mm', 'Layer 3 (mm)': 'mm',
-          'Roll ≥ required': 'pct'}, key='r3_baby')
-    bw = R['bw'].head(25).assign(Width=lambda d: d.width.astype(int).astype(str))
-    bar_chart(bw, 'Width', 'n_rolls', 'Most frequently produced baby-roll widths (rolls)')
-
-# ================================================================== Slitting orders (R4 + drill-down)
-with tabs[5]:
-    st.subheader('Report 4 — Width allocation per slitting order')
-    f1, f2, f3, f4 = st.columns(4)
-    types = f1.multiselect('Order type', sorted(conv.type.unique()), default=['Slitting'])
-    widths = f2.multiselect('Jumbo width (mm)', sorted(conv.W.dropna().unique().astype(int)))
-    confs = f3.multiselect('Pattern confidence', sorted(conv.pattern_confidence.dropna().unique()))
-    status = f4.selectbox('Width status', ['All', 'Complete width', 'Remainder <200 mm', 'Has rolls <200 mm', 'Invalid'])
-    v = conv.copy()
-    v['width_util'] = np.where(v.total_W_mm > 0, (v.lane_mm_total - v.lt200_lane_mm) / v.total_W_mm, np.nan)
-    v['width_waste'] = np.where(v.total_W_mm > 0, (v.lt200_lane_mm + v.rem_unusable_mm) / v.total_W_mm, np.nan)
-    if types: v = v[v.type.isin(types)]
-    if widths: v = v[v.W.isin(widths)]
-    if confs: v = v[v.pattern_confidence.isin(confs)]
-    if status == 'Complete width': v = v[v.complete_sets == v.sets]
-    elif status == 'Remainder <200 mm': v = v[v.rem_unusable_mm > 0]
-    elif status == 'Has rolls <200 mm': v = v[v.lt200_lane_mm > 0]
-    elif status == 'Invalid': v = v[v.pattern_confidence == 'Invalid']
-    st.caption(f'{len(v):,} orders')
-    show(v, {'conv_po': 'Slitting PO', 'po_date': 'Date', 'po_status': 'Status', 'type': 'Type', 'in_batches': 'Jumbo batch(es)',
-             'in_materials': 'Material', 'W': 'Jumbo W (mm)', 'out_widths': 'Baby-roll widths', 'pattern': 'Pattern per set',
-             'pattern_confidence': 'Confidence', 'sets': 'Sets', 'remaining_per_set': 'Remaining/set (mm)',
-             'rem_unusable_mm': 'Unusable rem. (mm)', 'rem_reusable_mm': 'Reusable rem. (mm)', 'width_util': 'Width util',
-             'width_waste': 'Width waste', 'in_kg': 'Input kg', 'out_kg': 'Output kg', 'unaccounted_kg': 'Unaccounted kg',
-             'yield_pct': 'Yield', 'excess_kg': 'Extra issue kg', 'scrap_kg': 'Total waste kg', 'scrap_pct': 'Wastage %', 'kg_reconcilable': 'Reconciled', 'exclusion_reason': 'Why not reconciled'},
-         {'Date': 'date', 'Jumbo W (mm)': 'mm', 'Width util': 'pct', 'Width waste': 'pct', 'Input kg': 'kg', 'Output kg': 'kg',
-          'Unaccounted kg': 'kg', 'Yield': 'pct', 'Unusable rem. (mm)': 'mm', 'Reusable rem. (mm)': 'mm', 'Extra issue kg': 'kg', 'Total waste kg': 'kg', 'Wastage %': 'pct'}, key='r4_orders')
-
-    st.subheader('Order drill-down')
-    po_no = st.selectbox('Slitting / conversion PO', v.conv_po.tolist() or conv.conv_po.tolist())
-    o = conv[conv.conv_po == po_no].iloc[0]
-    m = st.columns(5)
-    m[0].metric('Type', o.type); m[1].metric('Jumbo width', f"{o.W:,.0f} mm" if pd.notna(o.W) else '—')
-    m[2].metric('Input kg', f'{o.in_kg:,.1f}'); m[3].metric('Output kg', f'{o.out_kg:,.1f}', f'{o.out_kg - o.in_kg:+,.1f}', delta_color='off')
-    m[4].metric('Total waste', f'{o.scrap_kg:,.1f} kg', pct(o.scrap_pct) if o.scrap_scope == 'Yes' else 'not slitting', delta_color='off')
-    st.caption(f'Cut plan: {o.certainty if isinstance(o.certainty, str) else "n/a"} · leftover per jumbo: {o.remaining_per_set} mm')
-    if isinstance(o.pattern, str) and o.pattern and pd.notna(o.W):
-        segs = []
-        for si, s in enumerate(o.pattern.split(' / '), 1):
-            x0 = 0
-            for w in [float(t) for t in s.split('+')]:
-                segs.append({'Set': f'Set {si}', 'x0': x0, 'x1': x0 + w, 'Width': w, 'Kind': 'Baby roll' if w >= 200 else 'Roll <200 mm'}); x0 += w
-            if o.W - x0 > 0.5:
-                segs.append({'Set': f'Set {si}', 'x0': x0, 'x1': o.W, 'Width': o.W - x0,
-                             'Kind': 'Remainder ≥200 (reusable)' if o.W - x0 >= 200 else 'Remainder <200 (unusable)'})
-        sd = pd.DataFrame(segs)
-        base = alt.Chart(sd).encode(y=alt.Y('Set:N', title=None), x=alt.X('x0:Q', title='mm across jumbo width', scale=alt.Scale(domain=[0, max(o.W, sd.x1.max())])), x2='x1:Q')
-        bars = base.mark_bar(stroke='white', strokeWidth=2).encode(
-            color=alt.Color('Kind:N', scale=alt.Scale(domain=['Baby roll', 'Roll <200 mm', 'Remainder ≥200 (reusable)', 'Remainder <200 (unusable)'],
-                                                      range=[BLUE, '#eda100', '#1baf7a', '#e34948']), legend=alt.Legend(orient='bottom', title=None)),
-            tooltip=['Set', 'Kind', alt.Tooltip('Width:Q', format=',.0f')])
-        txt = base.mark_text(color='white', fontWeight='bold').encode(x=alt.X('mid:Q'), text=alt.Text('Width:Q', format=',.0f')).transform_calculate(mid='(datum.x0+datum.x1)/2')
-        st.altair_chart((bars + txt).properties(height=60 + 34 * sd.Set.nunique(), title=f'Slitting layout — {o.pattern_basis}'), width='stretch')
-    a, b = st.columns(2)
-    with a:
-        st.markdown('**Jumbo inputs**')
-        st.dataframe(T['cin'][T['cin']['Production Order No'] == po_no][['Batch No', 'Batch Item Code', 'item_name', 'width', 'created_qty', 'issued_kg', 'issue_nos', 'src_rows']]
-                     .rename(columns={'item_name': 'Item', 'width': 'Width', 'created_qty': 'Jumbo kg', 'issued_kg': 'Issued kg', 'issue_nos': 'Issue docs', 'src_rows': 'Source rows'}),
-                     hide_index=True, width='stretch')
-    with b:
-        st.markdown('**Baby-roll outputs**')
-        st.dataframe(bat[bat.conv_po == po_no][['Batch No', 'Batch Item Code', 'width', 'created_qty', 'current_stock', 'util_type', 'src_rows']]
-                     .rename(columns={'width': 'Width', 'created_qty': 'Created kg', 'current_stock': 'Stock kg', 'util_type': 'Status', 'src_rows': 'Source rows'}),
-                     hide_index=True, width='stretch')
-    if o.exclusion_reason:
-        st.info(f'Not KG-reconciled: {o.exclusion_reason}')
-
-# ================================================================== Wastage (R5)
-with tabs[6]:
-    st.subheader('Report 5 — Wastage analysis')
-    st.markdown('#### A. Wastage — width rule + extra issue, all slitting orders (main result)')
-    t = pd.DataFrame([
-        ('Slitting orders', f"{H['sc_orders']:,}"),
-        ('Slitting input', kg(H['sc_in_kg'])),
-        ('Usable baby rolls (200–1300 mm)', kg(H['sc_usable_kg'])),
-        ('Reusable remnant strips (≥200 mm)', kg(H['sc_reusable_kg'])),
-        ('Scrap — leftover strips <200 mm', kg(H['sc_strip_kg'])),
-        ('Scrap — baby rolls <200 mm', kg(H['sc_narrow_kg'])),
-        ('Waste — extra material issued over requirement', f"{kg(H['sc_excess_kg'])} ({H['sc_excess_orders']:,} orders)"),
-        ('Total waste', kg(H['sc_kg'])),
-        ('Wastage % (waste ÷ input)', pct(H['sc_pct'])),
-        ('Material utilization % (usable ÷ input)', pct(H['sc_usable_kg'] / H['sc_in_kg'])),
-        ('Orders creating scrap', f"{H['sc_orders_with_scrap']:,}"),
-        ('Lamination orders not covered', f"{H['sc_excluded_orders']:,} ({kg(H['sc_excluded_kg'])})")], columns=['Measure', 'Value'])
-    st.table(t.set_index('Measure'))
-    st.caption(RULE_TXT)
-    a, b = st.columns(2)
-    with a:
-        st.markdown('#### B. Recorded kg check — reconciled slitting orders')
-        t = pd.DataFrame([
-            ('Reconciled orders', f"{H['recon_orders']:,}"),
-            ('Jumbo input', kg(H['recon_in'])),
-            ('Usable output (≥200 mm)', kg(H['recon_out'] - H['recon_lt200'])),
-            ('Output rolls <200 mm (unusable)', kg(H['recon_lt200'])),
-            ('Scrap transactions in ERP', '0 kg (not recorded)'),
-            ('Unaccounted (net)', kg(H['recon_in'] - H['recon_out'])),
-            ('  – loss on loss-making orders', kg(loss_kg)),
-            ('  – gain on orders with output > input', kg(-H['recon_over_kg'])),
-            ('Unaccounted % (net)', pct((H['recon_in'] - H['recon_out']) / H['recon_in'])),
-            ('Gross loss %', pct(loss_kg / H['recon_in'])),
-            ('Material utilization %', pct((H['recon_out'] - H['recon_lt200']) / H['recon_in'])),
-            ('Coverage of slitting input', pct(H['recon_in'] / H['slit_in_total'], 1)),
-            ('Orders with output = input exactly', f"{H['recon_exact']:,}")], columns=['Measure', 'Value'])
-        st.table(t.set_index('Measure'))
-    with b:
-        st.markdown('#### C. Width totals (mm) — exact cut plans only')
-        t = pd.DataFrame([
-            ('Slitting orders analysed', f"{H['w_orders']:,}"),
-            ('Jumbo width processed (mm × sets)', f"{H['w_total']:,.0f}"),
-            ('Usable baby-roll width (mm)', f"{H['w_usable']:,.0f}"),
-            ('Baby rolls <200 mm (mm)', f"{H['w_lt200']:,.0f}"),
-            ('Remainder <200 mm (mm)', f"{H['w_rem_unusable']:,.0f}"),
-            ('Remainder ≥200 mm, reusable (mm)', f"{H['w_rem_reusable']:,.0f}"),
-            ('Width wastage %', pct(w_waste)),
-            ('Width utilization %', pct(H['w_usable'] / H['w_total'])),
-            ('Extra width over Layer 1 at FG (kg-weighted)', pct(fg_extra))], columns=['Measure', 'Value'])
-        st.table(t.set_index('Measure'))
-    st.caption('B compares the weights the ERP booked. In most orders the ERP books baby-roll weight = jumbo weight, so the strip '
-               'that was cut away is hidden inside the baby-roll weights; A recovers it from the widths.')
-
-# ================================================================== Comparisons (R6)
-with tabs[7]:
-    sub = st.radio('View', ['By jumbo width', 'Best combinations', 'Sub-200 mm remnants', 'Reusable remnant stock',
-                            'Highest-loss orders', 'Item-wise'], horizontal=True)
-    if sub == 'By jumbo width':
-        bw = R['by_w'].copy()
-        show(bw, {'W': 'Jumbo W (mm)', 'orders': 'Orders', 'jumbo_sets': 'Sets', 'in_kg': 'Input kg', 'width_waste_pct': 'Width waste',
-                  'width_util_pct': 'Width util', 'complete_sets': 'Complete sets', 'recon_in_kg': 'Reconciled kg',
-                  'unaccounted_pct': 'Unaccounted %'},
-             {'Jumbo W (mm)': 'mm', 'Input kg': 'kg', 'Reconciled kg': 'kg', 'Width waste': 'pct', 'Width util': 'pct', 'Unaccounted %': 'pct'}, key='r6_by_width')
-        top = bw[bw.in_kg > bw.in_kg.sum() * 0.002].assign(Jumbo=lambda d: d.W.astype(int).astype(str))
-        a, b = st.columns(2)
-        with a: bar_chart(top, 'Jumbo', 'width_waste_pct', 'Width wastage % by jumbo width', fmt='.1%')
-        with b: bar_chart(top.dropna(subset=['unaccounted_pct']), 'Jumbo', 'unaccounted_pct', 'Unaccounted kg % by jumbo width', fmt='.1%')
-    elif sub == 'Best combinations':
-        st.caption('Combinations that use 100% of the jumbo width — group these baby widths together.')
-        show(R['best'], {'W': 'Jumbo W (mm)', 'combo': 'Combination per set', 'orders': 'Orders', 'sets': 'Sets', 'in_kg': 'Input kg',
-                         'materials': 'Materials', 'sample_orders': 'Sample orders'}, {'Input kg': 'kg', 'Jumbo W (mm)': 'mm'}, key='r6_best')
-    elif sub == 'Sub-200 mm remnants':
-        st.caption('Combinations that create unusable width (<200 mm rolls or remainders).')
-        show(R['lt200'], {'W': 'Jumbo W (mm)', 'combo': 'Combination per set', 'orders': 'Orders', 'remaining_per_set': 'Remaining/set',
-                          'width_waste_pct': 'Width waste', 'unusable_mm': 'Rolls <200 (mm)', 'rem_unusable_mm': 'Remainder <200 (mm)',
-                          'sample_orders': 'Sample orders'}, {'Width waste': 'pct', 'Jumbo W (mm)': 'mm'}, key='r6_sub200')
-    elif sub == 'Reusable remnant stock':
-        st.caption('Slit rolls still in stock (recorded, usable — not waste).')
-        show(R['stock'], {'Batch No': 'Batch', 'Batch Item Code': 'Item', 'item_name': 'Item name', 'width': 'Width (mm)', 'current_stock': 'Stock kg',
-                          'created_on': 'Created', 'age_days': 'Age (days)', 'conv_po': 'From slitting PO'},
-             {'Width (mm)': 'mm', 'Stock kg': 'kg', 'Created': 'date', 'Age (days)': 'int'}, key='r6_stock')
-    elif sub == 'Highest-loss orders':
-        show(R['worst_kg'], {'conv_po': 'Slitting PO', 'W': 'Jumbo W', 'in_materials': 'Material', 'out_widths': 'Baby widths',
-                             'in_kg': 'Input kg', 'out_kg': 'Output kg', 'unaccounted_kg': 'Unaccounted kg', 'loss_pct': 'Loss %'},
-             {'Input kg': 'kg', 'Output kg': 'kg', 'Unaccounted kg': 'kg', 'Loss %': 'pct'}, key='r6_worst_kg')
+    st.markdown(STAGE2_RULE)
+    view = st.radio('Show by', ['Layer', 'Material', 'FG item', 'Roll issues'], horizontal=True, key='v2')
+    if H.get('ly_inside_est_orders'):
+        st.caption(f"{H['ly_inside_est_orders']:,} FG orders ({H['ly_inside_est_lines']:,} barrier/sealant roll issues) have Inside B2B "
+                   f"blank or below {engine.MIN_B2B} mm in the file; Inside B2B is taken as B2B − {engine.INSIDE_GAP} mm for them.")
+    if H.get('ly_dummy_lines'):
+        st.caption(f"{H['ly_dummy_lines']:,} roll issues ({H['ly_dummy_orders']:,} FG orders) have a B2B below "
+                   f"{engine.MIN_B2B} mm in the file (e.g. 1). They are shown as 'No B2B data' and left out of the extra-width figures.")
+    cols = {'lines': 'Roll issues', 'orders': 'FG orders', 'issued_kg': 'Issued kg', 'required_kg': 'Required kg',
+            'extra_kg': 'Extra kg', 'extra_pct': 'Extra %', 'exact_lines': 'Exact width issues',
+            'narrow_lines': 'Narrower than rule', 'avg_extra_mm': 'Avg extra (mm)'}
+    fmt = {'Issued kg': 'kg', 'Required kg': 'kg', 'Extra kg': 'kg', 'Extra %': 'pct',
+           'Roll issues': 'int', 'Exact width issues': 'int'}
+    if view == 'Layer':
+        show(R['ly_layer'], {'inferred_layer': 'Layer', **cols}, fmt, height=150, key='s2_layer')
+    elif view == 'Month':
+        show(R['ly_month'], {'po_month': 'Month', **cols}, fmt, key='s2_month')
+    elif view == 'Material':
+        bar_chart(R['ly_mat'].head(12), 'item_name', 'extra_kg', 'Extra kg by material', horizontal=True, height=360)
+        show(R['ly_mat'], {'item_name': 'Material', **cols}, fmt, key='s2_material')
+    elif view == 'FG item':
+        st.caption('One row per production order (Production Order No in the Excel) and material — in layer order (L1 printing first). '
+                   'Layer = position of the roll film in the FG Structure column (Used In Layer is "Layer Not Set" in this file). Sorted by PO number. '
+                   'Required width: printing = CEILING(B2B,10); barrier/sealant = CEILING(Inside B2B,10) + 10. '
+                   'Issued kg = Issued Qty This Batch (Excel). Per roll issue: extra mm = issued width − required width '
+                   '(0 if narrower); Extra mm adds that up over the roll issues of the row. Extra % = Σ extra mm ÷ Σ issued width. '
+                   'Required kg = Σ (Issued kg ÷ issued width × required width) per roll issue (= issued kg if the roll is narrower).')
+        fgc = {'po_no': 'PO number', 'po_date': 'PO date', 'fg_code_po': 'FG code', 'fg_name_po': 'FG item',
+               'layer_label': 'Layer', 'material': 'Material', 'lines': 'Roll issues',
+               'req_width': 'Required width (mm)', 'iss_width': 'Issued width (mm)',
+               'issued_kg': 'Issued kg', 'required_kg': 'Required kg', 'extra_mm': 'Extra mm', 'extra_mm_pct': 'Extra %',
+               'exact_lines': 'Exact width issues', 'narrow_lines': 'Narrower than rule', 'avg_extra_mm': 'Avg extra (mm)'}
+        st.caption('👉 Click a row (the box at its left edge) to open the detailed view of that PO below.')
+        clicked = show(R['ly_po_mat'], fgc, {**fmt, 'Required kg': 'kg2', 'Issued kg': 'kg2', 'Extra mm': 'mm', 'PO date': 'date'}, key='s2_fg', select=True)
+        cr = R['ly_po_mat'].iloc[clicked[0]] if clicked else None
+        po_detail_view(cr.po_no if cr is not None else None,
+                       (cr.po_no, cr.layer_label, cr.material) if cr is not None else None)
+    elif view == 'Material summary':
+        st.caption('One row per material and layer. Layer from the Structure column of each FG order (L1 = printing, L2+ = barrier/sealant).')
+        ms = R['ly_mat_sum']
+        show(ms, {'layer': 'Layer', 'material': 'Material', 'roll_widths': 'Roll widths used (mm)', 'orders': 'Jobs',
+                  **{c: v for c, v in cols.items() if c not in ('orders',)}},
+             {**fmt, 'Jobs': 'int'}, height=420, key='s2_matsum')
+        with st.expander('Jobs for one material'):
+            pick = st.selectbox('Material', ms.material.dropna().unique().tolist(), key='s2_matpick')
+            mj = R['ly_mat_jobs'][R['ly_mat_jobs'].material == pick]
+            show(mj, {'job': 'Job (FG order)', 'po_date': 'Date', 'roll_widths': 'Roll width (mm)', 'required': 'Required (mm)',
+                      'lines': 'Roll issues', 'issued_kg': 'Issued kg', 'required_kg': 'Required kg', 'extra_kg': 'Extra kg', 'extra_pct': 'Extra %'},
+                 {**fmt, 'Date': 'date'}, height=320, key='s2_matjobs')
+    elif view == 'Extra width (mm)':
+        w = R['ly_width'].assign(band=lambda d: pd.cut(d.extra_width_mm, [-1, 0.5, 5, 10, 20, 50, 100, 10000],
+                                                       labels=['0', '1–5', '6–10', '11–20', '21–50', '51–100', '>100']).astype(str))
+        wb_ = w.groupby('band', sort=False, as_index=False)[['lines', 'issued_kg', 'required_kg', 'extra_kg']].sum()
+        bar_chart(wb_, 'band', 'issued_kg', 'Issued kg by extra width (mm)', sort=None)
+        show(wb_, {'band': 'Extra width (mm)', 'lines': 'Roll issues', 'issued_kg': 'Issued kg', 'required_kg': 'Required kg', 'extra_kg': 'Extra kg'},
+             fmt, height=300, key='s2_band')
     else:
-        show(R['items'], {'in_items': 'Jumbo item', 'item_name': 'Item name', 'W': 'Width', 'orders': 'Orders', 'in_kg': 'Input kg',
-                          'unaccounted_kg': 'Unaccounted kg', 'unaccounted_pct': 'Unaccounted %', 'width_waste_pct': 'Width waste'},
-             {'Input kg': 'kg', 'Unaccounted kg': 'kg', 'Unaccounted %': 'pct', 'Width waste': 'pct'}, key='r6_items')
+        pick = st.selectbox('Matched layer', ['All'] + list(engine.LAYER_OK) + ['Roll narrower than required', 'No B2B data'])
+        f = R['fgi'] if pick == 'All' else R['fgi'][R['fgi'].inferred_layer == pick]
+        show(f.sort_values('extra_kg', ascending=False),
+             {'Production Order No': 'FG order', 'po_date': 'Date', 'fg_name_po': 'FG item', 'Batch No': 'Roll batch', 'item_name': 'Material',
+              'layers': 'Layers', 'b2b': 'B2B (mm)', 'inside_b2b': 'Inside B2B (mm)', 'calc_L1': 'Printing L1 (mm)', 'calc_L2': 'Barrier/Sealant (mm)',
+              'Batch Item Code': 'Item code', 'layer_label': 'Layer (from Structure)', 'structure': 'Structure', 'inferred_layer': 'Matched layer',
+              'width': 'Issued width (mm)', 'required_width': 'Required width (mm)', 'extra_width_mm': 'Extra (mm)',
+              'issued_kg': 'Issued kg (Issued Qty)', 'extra_kg': 'Extra kg'},
+             {'Date': 'date', 'Issued kg (Issued Qty)': 'kg', 'Extra kg': 'kg'}, key='s2_lines')
 
-# ================================================================== FG layer check
-with tabs[8]:
-    st.subheader('Baby-roll width vs required layer width (FG orders)')
-    st.caption('"Used In Layer" is not recorded, so each roll is matched to the required width it covers with the least excess (inferred).')
-    c = st.columns(4)
-    c[0].metric('FG issue lines', f'{len(fgi):,}')
-    c[1].metric('Matched to Layer 1', f'{len(l1):,}')
-    c[2].metric('Extra width over L1 (kg-weighted)', pct(fg_extra))
-    c[3].metric('Roll narrower than requirement', f"{int(fgi.inferred_layer.str.startswith('Roll narrower').sum()):,}")
-    ex = l1.assign(Band=pd.cut(l1.extra_width_mm, [-0.1, 0, 10, 20, 40, 80, 130, 10000],
-                               labels=['0', '1-10', '11-20', '21-40', '41-80', '81-130', '>130']).astype(str))
-    bar_chart(ex.groupby('Band', as_index=False).issued_kg.sum(), 'Band', 'issued_kg', 'Issued kg by Layer-1 extra-width band (mm)', sort=None)
-    show(fgi, {'Production Order No': 'FG order', 'fg_name_po': 'FG item', 'Batch No': 'Roll batch', 'width': 'Roll width',
-               'issued_kg': 'Issued kg', 'layers': 'Layers', 'b2b': 'B2B', 'inside_b2b': 'Inside B2B', 'calc_L1': 'Layer 1',
-               'calc_L2': 'Layer 2', 'calc_L3': 'Layer 3', 'inferred_layer': 'Inferred layer', 'extra_width_mm': 'Extra (mm)'},
-         {'Issued kg': 'kg'}, key='fg_detail')
+# ================================================================== Ideal sizes
+with tabs[3]:
+    st.markdown(f"**Ideal jumbo and baby-roll sizes for each material**, worked out from the file you provided "
+                f"({H['id_from']:%d-%b-%Y} to {H['id_to']:%d-%b-%Y}, {H['id_orders']:,} slitting orders). "
+                "The material is the film of the jumbo roll; the baby rolls cut from it are the same film.")
+    st.caption(f"Ideal jumbo width = used in at least {engine.IDEAL_MIN_ORDERS_MAT} slitting orders of that material, with waste at or below "
+               f"the overall {pct(H['id_overall_pct'])}. Ideal baby-roll width = at least {engine.IDEAL_MIN_ROLLS_MAT} rolls of that material, "
+               f"cut in zero-waste orders at least as often as the average roll ({H['id_baby_bench']:.0%}). Widths listed most-used first.")
+    bm = R['id_by_mat']
+    show(bm, {'in_materials': 'Material', 'ideal_jumbo': 'Ideal jumbo widths (mm)', 'ideal_baby': 'Ideal baby-roll widths (mm)',
+              'best_plans': 'Best zero-waste cut plans (jumbo → baby rolls)', 'orders': 'Slitting orders', 'in_kg': 'Jumbo input kg',
+              'scrap_pct': 'Wastage %', 'jumbo_used': 'All jumbo widths used (mm)'},
+         {'Slitting orders': 'int', 'Jumbo input kg': 'kg', 'Wastage %': 'pct'}, height=420, key='id_by_mat')
 
-# ================================================================== Planner (R7)
-with tabs[9]:
-    st.subheader('Report 7 — Purchasing recommendations')
-    fam = R['fam']
-    show(fam, {'material': 'Material family', 'baby_kg_ge200': 'Baby kg', 'top_widths_covering_85pct': 'Most demanded widths',
-               'jumbo_widths_bought': 'Widths bought', 'observed_width_waste_pct': 'Observed width waste',
-               'best_bought_width': 'Best bought width', 'best_bought_trim_pct': 'Its expected trim',
-               'worst_bought_width': 'Weakest bought width', 'worst_bought_trim_pct': 'Its expected trim ',
-               'best_any_width_600_1300': 'Best widths (model)'},
-         {'Baby kg': 'kg', 'Observed width waste': 'pct', 'Its expected trim': 'pct', 'Its expected trim ': 'pct'}, height=300, key='r7_family')
-
-    st.subheader('Jumbo width planner')
-    st.caption('Enter the baby widths you need; see which jumbo widths fill best (unlimited lanes of the chosen widths).')
-    a, b = st.columns(2)
-    fam_pick = a.selectbox('Pre-fill from material family (optional)', ['—'] + fam.material.tolist())
-    default_w = fam.set_index('material').loc[fam_pick, 'top_widths_covering_85pct'] if fam_pick != '—' else '530, 490, 410'
-    wtxt = a.text_input('Baby widths (mm, comma-separated)', value=default_w)
-    jtxt = b.text_input('Jumbo widths to compare (mm)', value='970, 1000, 1060, 1100, 1200, 1250, 1300')
-    try:
-        bws = [float(x) for x in wtxt.replace(';', ',').split(',') if x.strip()]
-        jws = [float(x) for x in jtxt.replace(';', ',').split(',') if x.strip()]
-        pl = engine.plan_jumbo_widths(bws, jws)
-        pl['Trim %'] *= 100; pl['Avg trim % when each width must be cut'] *= 100
-        st.dataframe(pl, hide_index=True, width='stretch',
-                     column_config={'Trim %': st.column_config.NumberColumn(format='%.2f%%'),
-                                    'Avg trim % when each width must be cut': st.column_config.NumberColumn(format='%.2f%%')})
-        if any(w < 200 for w in bws):
-            st.warning('Widths below 200 mm are ignored (unusable by rule).')
-    except ValueError:
-        st.error('Use numbers separated by commas, e.g. 530, 490, 410')
-
-    st.subheader('Remnant finder')
-    st.caption('In-stock slit rolls that can serve a needed width (same width or up to the tolerance wider).')
-    a, b, c = st.columns(3)
-    need = a.number_input('Needed width (mm)', 200, 1300, 480, step=5)
-    tol = b.number_input('Tolerance (mm wider)', 0, 100, 10, step=5)
-    mats = ['Any'] + sorted(R['stock'].material.dropna().unique().tolist())
-    mat = c.selectbox('Material', mats)
-    fr = engine.find_remnants(R, need, tol, None if mat == 'Any' else mat)
-    st.caption(f'{len(fr):,} rolls · {fr.current_stock.sum():,.0f} kg')
-    show(fr, {'Batch No': 'Batch', 'item_name': 'Item', 'width': 'Width (mm)', 'current_stock': 'Stock kg', 'age_days': 'Age (days)',
-              'created_on': 'Created'}, {'Stock kg': 'kg', 'Width (mm)': 'mm', 'Created': 'date'}, height=300, key='remnants')
+    st.subheader('Details for one material')
+    mat = st.selectbox('Material', R['id_materials'], key='id_mat')
+    ij = R['id_jumbo_mat'][R['id_jumbo_mat'].in_materials == mat]
+    ib = R['id_baby_mat'][R['id_baby_mat'].in_materials == mat]
+    ip = R['id_plans_mat'][R['id_plans_mat'].in_materials == mat]
+    row = bm[bm.in_materials == mat].iloc[0]
+    c = st.columns(3)
+    c[0].metric('Ideal jumbo widths (mm)', row.ideal_jumbo)
+    c[1].metric('Ideal baby-roll widths (mm)', row.ideal_baby if len(row.ideal_baby) < 40 else f"{row.ideal_baby.count(',') + 1} widths")
+    c[2].metric('Wastage %', pct(row.scrap_pct), f"{row.orders:,} orders · {kg(row.in_kg)}", delta_color='off')
+    a, b = st.columns(2, gap='large')
+    with a:
+        st.markdown('**Jumbo roll widths**')
+        show(ij, {'W': 'Jumbo width (mm)', 'verdict': 'Verdict', 'orders': 'Orders', 'in_kg': 'Input kg', 'scrap_pct': 'Wastage %',
+                  'best_plan': 'Best cut plan (zero waste)'},
+             {'Jumbo width (mm)': 'mm', 'Orders': 'int', 'Input kg': 'kg', 'Wastage %': 'pct'}, height=320, key='id_jumbo')
+    with b:
+        st.markdown('**Baby roll widths (200 mm and above)**')
+        show(ib, {'width': 'Baby-roll width (mm)', 'verdict': 'Verdict', 'rolls': 'Rolls', 'kg': 'Kg made',
+                  'zero_waste_pct': 'Cut with zero waste', 'main_jumbo': 'Cut from jumbo (mm)'},
+             {'Baby-roll width (mm)': 'mm', 'Rolls': 'int', 'Kg made': 'kg', 'Cut with zero waste': 'pct'}, height=320, key='id_baby')
+    st.markdown('**Zero-waste cut plans for this material**')
+    show(ip, {'W': 'Jumbo width (mm)', 'combo': 'Baby-roll widths per jumbo', 'orders': 'Orders', 'in_kg': 'Input kg'},
+         {'Jumbo width (mm)': 'mm', 'Orders': 'int', 'Input kg': 'kg'}, height=260, key='id_plans')
 
 # ================================================================== Download
-with tabs[10]:
-    st.subheader('Full Excel report')
-    st.write('23 sheets: summary, column mapping, method, data quality, Reports 1–7 with live formulas, charts and cleaned data.')
+with tabs[4]:
+    st.subheader('Excel report')
+    st.write('8 sheets: Summary, Slitting Orders, Slitting Breakdown, Layer Check, Layer Breakdown, Ideal Sizes, Data Issues, Method. '
+             'Waste and extra-width columns are live formulas.')
     recalc = False
     try:
         import win32com.client  # noqa: F401
@@ -501,9 +446,8 @@ with tabs[10]:
     except Exception:
         st.caption('Excel will calculate the formulas when the file is opened.')
     if st.button('Generate report', type='primary'):
-        with st.spinner('Writing workbook … (about 1 minute)'):
-            key = hashlib.md5(data).hexdigest()[:8]
-            out = Path(tempfile.gettempdir()) / f'Jumbo_Roll_Wastage_{key}.xlsx'
+        with st.spinner('Writing workbook …'):
+            out = Path(tempfile.gettempdir()) / f'Jumbo_Roll_Wastage_{hashlib.md5(data).hexdigest()[:8]}.xlsx'
             excel_report.write_workbook(T, R, raw, str(out), source_name=src_name)
             if recalc:
                 import pythoncom, win32com.client as w
@@ -518,3 +462,6 @@ with tabs[10]:
     if 'report' in st.session_state:
         st.download_button('⬇ Download Excel report', st.session_state['report'], file_name=st.session_state['report_name'],
                            mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', type='primary')
+
+with tabs[5]:
+    phase2.ui.render(raw, T, R)
