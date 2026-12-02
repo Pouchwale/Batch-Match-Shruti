@@ -26,11 +26,11 @@ export default function Login({ onIn, expired }) {
         <div className="bg-blue border-b-[3px] border-ink px-6 py-6">
           <img src="/logo-pink.png" alt="PouchWale" className="h-9 mb-3" />
           <h1 className="pw-display text-[34px] text-white leading-none">BATCH-MATCH</h1>
-          <div className="text-[14px] font-semibold text-white/90 mt-2">Sign in to continue</div>
+          <div className="text-[14px] font-semibold text-white/90 mt-2">Sign in with your GP3 Home user name and password</div>
         </div>
         <div className="px-6 py-6 space-y-4">
           {expired && !err && <div className="text-[13.5px] font-bold text-fg2">You were signed out. Please sign in again.</div>}
-          <Field label="User name">
+          <Field label="GP3 Home user name">
             <input className="pw-field" value={u} onChange={e => setU(e.target.value)} autoComplete="username" autoFocus autoCapitalize="none" />
           </Field>
           <Field label="Password">
@@ -40,7 +40,7 @@ export default function Login({ onIn, expired }) {
           <button className="pw-btn pw-btn-pink w-full justify-center" disabled={busy || !u || !p}>
             <LogIn size={16} strokeWidth={2.6} /> {busy ? 'Signing in…' : 'Sign in'}
           </button>
-          <div className="text-[12.5px] font-semibold text-fg2">No account? Ask the super admin to create one for you.</div>
+          <div className="text-[12.5px] font-semibold text-fg2">No access yet? Ask the super admin to add you.</div>
         </div>
       </motion.form>
     </div>

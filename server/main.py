@@ -841,14 +841,32 @@ def users_list():
     return core.clean({'users': auth.list_users(), **auth.catalogue()})
 
 
+@app.get('/api/users/gp3')
+def users_gp3(fresh: int = 0):
+    """Active GP3 Home employees not added yet, for the "Add from GP3 Home" picker (no passwords: GP3 Home never gives them)."""
+    if not auth.master_on():
+        raise HTTPException(409, 'GP3 Home is not connected: set MASTER_URL, MASTER_API_KEY and MASTER_APP_CODE in .env.')
+    try:
+        emps = auth.gp3_employees(fresh=bool(fresh))
+    except auth.MasterDown:
+        raise HTTPException(503, 'Could not reach GP3 Home. Try again in a minute.')
+    have = {u['username'] for u in auth.list_users()}
+    keep = ('id', 'employeeCode', 'fullName', 'department', 'designation', 'username', 'status')
+    return {'employees': [{k: e.get(k) for k in keep} | {'added': str(e.get('username') or '').lower() in have}
+                          for e in emps if e.get('username') and e.get('status') == 'active']}
+
+
 @app.post('/api/users')
 async def users_create(request: Request):
     b = await request.json()
     try:
         auth.create(b.get('username'), b.get('name'), b.get('password'), b.get('modules'), b.get('actions'),
-                    request.state.user['username'])
+                    request.state.user['username'], source='gp3' if b.get('source') == 'gp3' else 'local',
+                    super_=bool(b.get('super')))
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except auth.MasterDown:
+        raise HTTPException(503, 'Could not reach GP3 Home. Try again in a minute.')
     return core.clean({'users': auth.list_users()})
 
 
@@ -857,7 +875,8 @@ async def users_update(username: str, request: Request):
     b = await request.json()
     try:
         auth.update(username, request.state.user['username'], name=b.get('name'), modules=b.get('modules'),
-                    actions=b.get('actions'), active=b.get('active'), pw=b.get('password') or None)
+                    actions=b.get('actions'), active=b.get('active'), pw=b.get('password') or None,
+                    super_=b.get('super'))
     except KeyError:
         raise HTTPException(404, f'No user {username}')
     except ValueError as e:
@@ -871,6 +890,8 @@ def users_delete(username: str, request: Request):
         auth.delete(username, request.state.user['username'])
     except KeyError:
         raise HTTPException(404, f'No user {username}')
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return core.clean({'users': auth.list_users()})
 
 

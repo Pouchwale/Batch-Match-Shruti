@@ -1,14 +1,15 @@
 """Users, logins and access.
 
-The SUPER ADMIN is set in .env (SUPERADMIN_USER, default "superadmin", and SUPERADMIN_PASSWORD; ADMIN_PASSWORD also
-works). It always exists, can do everything, and is the only one who can create, change or remove users. It cannot be
-locked out from the app: to change its password, change .env and restart.
+Sign-in is with the GP3 HOME user name and password (the company user master, MASTER_URL / MASTER_API_KEY /
+MASTER_APP_CODE in .env): GP3 Home checks the password, this app never sees or stores it. Only people the super admin
+added on the Users page get in. A SUPER ADMIN can do everything, including managing users; there is always at least one.
+An optional emergency super admin can be set in .env (SUPERADMIN_USER, default "superadmin", and SUPERADMIN_PASSWORD).
 
 Every other user is created by the super admin on the Users page and gets:
   modules  the pages they can open (and the data behind them),
   actions  what they may change (plan stock, approve plans, change data rows, index settings).
 
-Logins are switched OFF until a super admin password is set: then the app works as before (everyone can view; changing
+Logins are switched OFF until GP3 Home or a super admin password is set: then the app works as before (everyone can view; changing
 data rows, index settings and users stays off). Once it is set, every /api call needs a login.
 
 Stored in phase2_data (local, never committed): users.json (passwords only as salted PBKDF2 hashes), sessions.json
@@ -63,7 +64,66 @@ def _super_pw():
 
 
 def enabled():
-    return bool(_super_pw())
+    return bool(_super_pw()) or master_on()
+
+
+# ---------------------------------------------------------------- GP3 Home (the company user master)
+# Users added "from GP3 Home" sign in with their GP3 Home user name and password: the password is checked by GP3 Home
+# (POST /auth/login), never stored or seen here. Only people added on the Users page get in.
+def _mcfg():
+    return ((os.environ.get('MASTER_URL') or '').rstrip('/'), os.environ.get('MASTER_API_KEY') or '',
+            os.environ.get('MASTER_APP_CODE') or '')
+
+
+def master_on():
+    return all(_mcfg())
+
+
+class MasterDown(Exception):
+    pass
+
+
+def _master(method, path, body=None, timeout=20):
+    """(status, json) from GP3 Home. Raises MasterDown when it cannot be reached."""
+    import urllib.error
+    import urllib.request
+    url, key, code = _mcfg()
+    rq = urllib.request.Request(url + path, data=json.dumps(body).encode() if body is not None else None, method=method,
+                                headers={'Content-Type': 'application/json', 'X-API-Key': key, 'X-App-Code': code})
+    try:
+        with urllib.request.urlopen(rq, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b'null')
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b'null')
+        except ValueError:
+            return e.code, None
+    except Exception as e:
+        raise MasterDown(str(e))
+
+
+_ecache = {'at': 0, 'd': None}
+
+
+def gp3_employees(fresh=False):
+    """Every employee in GP3 Home (no passwords: GP3 Home never gives them out). Kept 5 minutes."""
+    if fresh or _ecache['d'] is None or time.time() - _ecache['at'] > 300:
+        st, d = _master('GET', '/employees')
+        if st != 200 or not isinstance(d, (list, dict)):
+            raise MasterDown(f'GP3 Home answered {st}')
+        _ecache.update(at=time.time(), d=d['data'] if isinstance(d, dict) else d)
+    return _ecache['d']
+
+
+def _gp3_login(username, pw):
+    """True when GP3 Home accepts this user name and password."""
+    st, d = _master('POST', '/auth/login', {'username': username, 'password': pw})
+    if st == 200 and isinstance(d, dict) and d.get('token'):
+        emp = d.get('employee') or {}
+        return not emp.get('username') or str(emp['username']).strip().lower() == username
+    if st in (400, 401, 403, 404):
+        return False
+    raise MasterDown(f'GP3 Home answered {st}')
 
 
 # ---------------------------------------------------------------- files
@@ -130,14 +190,19 @@ def profile(username):
     """{username, name, super, modules, actions} of an active user, or None."""
     if not username:
         return None
-    if username == super_user() and enabled():
-        return {'username': username, 'name': 'Super admin', 'super': True, 'modules': MOD_IDS + ['users'], 'actions': ACT_IDS}
+    if username == super_user() and _super_pw():
+        return {'username': username, 'name': 'Super admin', 'super': True, 'source': 'env', 'modules': MOD_IDS + ['users'],
+                'actions': ACT_IDS}
     u = _users().get(username)
     if not u or not u.get('active', True):
         return None
+    if u.get('super'):
+        return {'username': username, 'name': u.get('name') or username, 'super': True, 'source': u.get('source') or 'local',
+                'modules': MOD_IDS + ['users'], 'actions': ACT_IDS}
     mods = [m for m in u.get('modules', []) if m in MOD_IDS]
     acts = [a for a in u.get('actions', []) if a in ACT_IDS and dict((x[0], x[3]) for x in ACTIONS)[a] in mods]
-    return {'username': username, 'name': u.get('name') or username, 'super': False, 'modules': mods, 'actions': acts}
+    return {'username': username, 'name': u.get('name') or username, 'super': False, 'source': u.get('source') or 'local',
+            'modules': mods, 'actions': acts}
 
 
 def can(p, perm):
@@ -164,10 +229,18 @@ def login(username, pw):
         if f and f[0] >= MAX_FAILS and time.time() - f[1] < LOCK_S:
             raise ValueError(f'Too many wrong passwords. Try again in {int((LOCK_S - (time.time() - f[1])) / 60) + 1} minutes.')
         ok = False
-        if username == super_user() and enabled():
+        u = _users().get(username)
+        if username == super_user() and _super_pw():
             ok = hmac.compare_digest(pw.encode(), _super_pw().encode())
+        elif u and u.get('source') == 'gp3' or (not u and master_on()):
+            try:
+                ok = master_on() and _gp3_login(username, pw)
+            except MasterDown:
+                raise ValueError('Could not reach GP3 Home to check your password. Try again in a minute.')
+            if ok and not (u and u.get('active', True)):    # right GP3 Home password, but not given access here
+                _log('login-no-access', username)
+                raise ValueError('Your GP3 Home login is right, but you have no access to BATCH-MATCH yet. Ask the super admin.')
         else:
-            u = _users().get(username)
             ok = bool(u and u.get('active', True) and _check(pw, u.get('pw', '')))
         if not ok:
             n = (f[0] if f and time.time() - f[1] < LOCK_S else 0) + 1
@@ -217,12 +290,16 @@ def _end_sessions(username):
 
 # ---------------------------------------------------------------- managing users (super admin)
 def list_users():
-    out = [{'username': super_user(), 'name': 'Super admin', 'super': True, 'active': True, 'modules': MOD_IDS, 'actions': ACT_IDS}]
-    for k, u in sorted(_users().items()):
-        out.append({'username': k, 'name': u.get('name') or k, 'super': False, 'active': u.get('active', True),
+    out = []
+    if _super_pw():
+        out.append({'username': super_user(), 'name': 'Super admin (.env)', 'super': True, 'env': True, 'active': True,
+                    'source': 'env', 'modules': MOD_IDS, 'actions': ACT_IDS})
+    for k, u in sorted(_users().items(), key=lambda kv: (not kv[1].get('super'), (kv[1].get('name') or kv[0]).lower())):
+        out.append({'username': k, 'name': u.get('name') or k, 'super': bool(u.get('super')), 'active': u.get('active', True),
+                    'source': u.get('source') or 'local', 'department': u.get('department'), 'designation': u.get('designation'),
+                    'employee_code': u.get('employee_code'),
                     'modules': u.get('modules', []), 'actions': u.get('actions', []), 'created_at': u.get('created_at'),
-                    'created_by': u.get('created_by'), 'updated_at': u.get('updated_at'), 'updated_by': u.get('updated_by'),
-                    'last_login': None})
+                    'created_by': u.get('created_by'), 'updated_at': u.get('updated_at'), 'updated_by': u.get('updated_by')})
     last = {}
     try:
         with open(LOG, encoding='utf-8') as f:
@@ -250,64 +327,95 @@ def _clean_access(modules, actions):
     return [m for m in MOD_IDS if m in mods], [a for a in ACT_IDS if a in acts]
 
 
-def create(username, name, pw, modules, actions, by):
+def _supers_left(d):
+    """How many super admins can still sign in (the .env one counts)."""
+    return (1 if _super_pw() else 0) + sum(1 for u in d.values() if u.get('super') and u.get('active', True))
+
+
+def create(username, name, pw, modules, actions, by, source='local', super_=False):
+    """A local user (with a password kept here) or a GP3 Home user (signs in with the GP3 Home password)."""
     username = (username or '').strip().lower()
-    if not re.fullmatch(r'[a-z0-9._-]{3,32}', username):
-        raise ValueError('User name: 3 to 32 letters, digits, dots, dashes or underscores (no spaces).')
     with _LOCK:
         d = dict(_read(USERS, {}))
-        if username == super_user() or username in d:
-            raise ValueError(f'The user name "{username}" is already taken.')
+        if username == super_user() and _super_pw() or username in d:
+            raise ValueError(f'The user "{username}" is already added.')
         mods, acts = _clean_access(modules, actions)
-        if not mods:
+        if not mods and not super_:
             raise ValueError('Give the user at least one page.')
-        d[username] = {'name': (name or '').strip()[:60] or username, 'pw': _hash(_valid_pw(pw)), 'modules': mods,
-                       'actions': acts, 'active': True, 'created_at': time.time(), 'created_by': by}
+        e = {'modules': mods, 'actions': acts, 'active': True, 'super': bool(super_), 'created_at': time.time(), 'created_by': by}
+        if source == 'gp3':
+            emp = next((x for x in gp3_employees() if str(x.get('username') or '').strip().lower() == username), None)
+            if emp is None:
+                raise ValueError(f'"{username}" is not a user name in GP3 Home.')
+            if emp.get('status') != 'active':
+                raise ValueError(f'{emp.get("fullName")} is "{emp.get("status")}" in GP3 Home.')
+            e.update(source='gp3', name=emp.get('fullName') or username, employee_id=emp.get('id'),
+                     employee_code=emp.get('employeeCode'), department=emp.get('department'), designation=emp.get('designation'))
+        else:
+            if not re.fullmatch(r'[a-z0-9._-]{3,32}', username):
+                raise ValueError('User name: 3 to 32 letters, digits, dots, dashes or underscores (no spaces).')
+            e.update(source='local', name=(name or '').strip()[:60] or username, pw=_hash(_valid_pw(pw)))
+        d[username] = e
         _write(USERS, d)
-    _log('user-created', by, user=username, modules=mods, actions=acts)
+    _log('user-created', by, user=username, source=e['source'], super=e['super'], modules=mods, actions=acts)
 
 
-def update(username, by, name=None, modules=None, actions=None, active=None, pw=None):
+def update(username, by, name=None, modules=None, actions=None, active=None, pw=None, super_=None):
     with _LOCK:
-        d = dict(_read(USERS, {}))
+        d = json.loads(json.dumps(_read(USERS, {})))
         u = d.get(username)
         if u is None:
             raise KeyError(username)
-        if name is not None:
+        if username == by and (active is False or super_ is False):
+            raise ValueError('You cannot switch off yourself or remove your own super admin rights.')
+        if name is not None and u.get('source') != 'gp3':
             u['name'] = name.strip()[:60] or username
+        if super_ is not None:
+            u['super'] = bool(super_)
         if modules is not None or actions is not None:
             mods, acts = _clean_access(modules if modules is not None else u['modules'], actions if actions is not None else u['actions'])
-            if not mods:
+            if not mods and not u.get('super'):
                 raise ValueError('Give the user at least one page (or switch the user off).')
             u['modules'], u['actions'] = mods, acts
         if pw:
+            if u.get('source') == 'gp3':
+                raise ValueError('This user signs in with the GP3 Home password; change it in GP3 Home.')
             u['pw'] = _hash(_valid_pw(pw))
         if active is not None:
             u['active'] = bool(active)
+        if _supers_left(d) == 0:
+            raise ValueError('There must always be at least one super admin who can sign in.')
         u.update(updated_at=time.time(), updated_by=by)
         _write(USERS, d)
-    if pw or active is False:
-        _end_sessions(username)          # a new password or a switched-off user: logged out everywhere
-    _log('user-changed', by, user=username, **{k: v for k, v in (('name', name), ('modules', u['modules']), ('actions', u['actions']),
-                                                                  ('active', active), ('password', 'reset' if pw else None)) if v is not None})
+    if pw or active is False or super_ is False:
+        _end_sessions(username)          # new password, switched off or rights taken: signed out everywhere
+    _log('user-changed', by, user=username, **{k: v for k, v in (('modules', u['modules']), ('actions', u['actions']),
+                                                                  ('active', active), ('super', super_),
+                                                                  ('password', 'reset' if pw else None)) if v is not None})
 
 
 def delete(username, by):
+    if username == by:
+        raise ValueError('You cannot remove yourself.')
     with _LOCK:
         d = dict(_read(USERS, {}))
         if d.pop(username, None) is None:
             raise KeyError(username)
+        if _supers_left(d) == 0:
+            raise ValueError('There must always be at least one super admin who can sign in.')
         _write(USERS, d)
     _end_sessions(username)
     _log('user-removed', by, user=username)
 
 
 def change_own(username, old, new):
-    if username == super_user():
-        raise ValueError('The super admin password is set in the .env file (SUPERADMIN_PASSWORD). Change it there and restart the app.')
+    if username == super_user() and _super_pw():
+        raise ValueError('The .env super admin password is set in the .env file (SUPERADMIN_PASSWORD). Change it there and restart the app.')
     with _LOCK:
         d = dict(_read(USERS, {}))
         u = d.get(username)
+        if u is not None and u.get('source') == 'gp3':
+            raise ValueError('You sign in with your GP3 Home password. Change it in GP3 Home.')
         if u is None or not _check(old or '', u.get('pw', '')):
             raise ValueError('Your current password is wrong.')
         u['pw'] = _hash(_valid_pw(new))
@@ -317,5 +425,6 @@ def change_own(username, old, new):
 
 
 def catalogue():
-    return {'modules': [{'id': a, 'label': b, 'help': c} for a, b, c in MODULES],
+    return {'gp3': master_on(),
+            'modules': [{'id': a, 'label': b, 'help': c} for a, b, c in MODULES],
             'actions': [{'id': a, 'label': b, 'help': c, 'needs': d} for a, b, c, d in ACTIONS]}

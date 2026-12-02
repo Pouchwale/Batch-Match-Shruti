@@ -125,13 +125,13 @@ function UserBox({ onLogout }) {
         <span className={`h-8 w-8 shrink-0 rounded-full border-2 border-ink flex items-center justify-center text-[13px] font-extrabold ${user.super ? 'bg-yellow' : 'bg-blue-tint'}`}>
           {user.super ? <Crown size={14} strokeWidth={2.6} /> : user.name.slice(0, 1).toUpperCase()}</span>
         <span className="min-w-0 leading-tight">
-          <span className="block text-[13px] font-extrabold truncate">{user.super ? 'Super admin' : user.name}</span>
-          <span className="block text-[11.5px] font-semibold text-fg2 truncate">@{user.username}</span>
+          <span className="block text-[13px] font-extrabold truncate">{user.name}</span>
+          <span className="block text-[11.5px] font-semibold text-fg2 truncate">{user.super ? 'Super admin · ' : ''}@{user.username}</span>
         </span>
       </div>
       <div className="grid grid-cols-2 gap-1.5 mt-2">
-        {!user.super && <button className="pw-btn pw-btn-outline pw-btn-sm !px-2 !text-[11px] justify-center" onClick={() => setPw(true)}><KeyRound size={12} strokeWidth={2.6} /> Password</button>}
-        <button className={`pw-btn pw-btn-outline pw-btn-sm !px-2 !text-[11px] justify-center ${user.super ? 'col-span-2' : ''}`} onClick={onLogout}><LogOut size={12} strokeWidth={2.6} /> Log out</button>
+        {user.source === 'local' && <button className="pw-btn pw-btn-outline pw-btn-sm !px-2 !text-[11px] justify-center" onClick={() => setPw(true)}><KeyRound size={12} strokeWidth={2.6} /> Password</button>}
+        <button className={`pw-btn pw-btn-outline pw-btn-sm !px-2 !text-[11px] justify-center ${user.source === 'local' ? '' : 'col-span-2'}`} onClick={onLogout}><LogOut size={12} strokeWidth={2.6} /> Log out</button>
       </div>
       {pw && <Password onClose={() => setPw(false)} />}
     </div>

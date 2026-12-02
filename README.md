@@ -126,10 +126,10 @@ The ERP Excel is **not** held in memory any more.
 
 ## Users and access
 
-Logins switch on when `SUPERADMIN_PASSWORD` is set in `.env` (restart after changing it). Until then the app is open to view, and changing data rows, index settings and users is off.
+People sign in with their **GP3 Home** user name and password (the company user master). GP3 Home checks the password; this app never sees or stores it. Only people a super admin has added get in. Set `MASTER_URL`, `MASTER_API_KEY` and `MASTER_APP_CODE` in `.env` (restart after changing it).
 
-- **Super admin** (`SUPERADMIN_USER`, default `superadmin`): every page, every action, and the **Users & access** page. Its password lives only in `.env`.
-- **Users & access** (super admin only): create users with a user name and password, tick the **pages** they may open (Home, Cutting waste, Rolls too wide, Best roll sizes, Plan stock, Download Excel, Data index) and the **actions** they may do (make stock plans, approve plans, change data, index settings). Quick-start presets: View everything, Planner, Plan approver, Plant, Data editor. Users can be changed, given a new password, switched off or removed; access changes apply on their next click, a new password or switching off signs them out.
+- **Super admins** (a user marked "Super admin" on the Users page, plus the optional emergency `SUPERADMIN_USER` / `SUPERADMIN_PASSWORD` from `.env` for when GP3 Home cannot be reached): every page, every action, and the **Users & access** page. There is always at least one; nobody can remove or switch off themselves.
+- **Users & access** (super admins only): "Add from GP3 Home" lists the active GP3 Home employees; pick one, tick the **pages** they may open (Home, Cutting waste, Rolls too wide, Best roll sizes, Plan stock, Download Excel, Data index) and the **actions** they may do (make stock plans, approve plans, change data, index settings), or make them super admin. Local users with a password kept here can still be made. Access changes apply on their next click; switching off signs them out.
 - Every `/api` call is checked on the server (`server/main.py`, `RULES`), not just hidden in the menu; anything not listed there is super admin only. Plans and data changes are saved under the signed-in user's name.
-- Stored in `phase2_data/` (never committed): `users.json` (salted PBKDF2 password hashes), `sessions.json` (hashes of sign-in tokens), `users_log.jsonl` (sign-ins and user changes). 5 wrong passwords lock that user name for 5 minutes.
+- Stored in `phase2_data/` (never committed): `users.json` (who has access; local users' salted PBKDF2 password hashes), `sessions.json` (hashes of sign-in tokens), `users_log.jsonl` (sign-ins and user changes). 5 wrong passwords lock that user name here for 5 minutes.
 - Machine callers (e.g. IMS) need a user too: `POST /api/auth/login` returns a token valid for `AUTH_SESSION_HOURS`; send it as `Authorization: Bearer <token>`.
