@@ -213,8 +213,7 @@ def plan(jobs, stock, base, weights, rules, laminates, step=None):
                 break
             if step:
                 step(f'Checking structures in the store (round {it + 1})')
-            res_s = O.run(st, stock, base, weights, buy=False)
-            al_s, _ = O.stock_allocation(res_s, st)
+            res_s, al_s, _ = O.run_alloc(st, stock, base, weights, buy=False)
             cov = _covered(al_s)
             new, changed = [], False
             for i, r in st.iterrows():
@@ -238,12 +237,11 @@ def plan(jobs, stock, base, weights, rules, laminates, step=None):
     fin = rows[rows.required_kg > 0.05].reset_index(drop=True)
     if step:
         step('Distributing the stock over the open jobs (OR-Tools)')
-    res = O.run(fin, stock, base, weights, buy=False)
+    res, al, back = O.run_alloc(fin, stock, base, weights, buy=False)
 
     # rule 2: urgent China PET jobs still not covered may be cut with more waste
     info = {'relaxed': [], 'urgent_days': rules.get('urgent_days', 3)}
     soon = pd.Timestamp.today().normalize() + pd.Timedelta(days=int(rules.get('urgent_days', 3)))
-    al, _ = O.stock_allocation(res, fin)
     cov = _covered(al)
     fin['got_kg'] = [cov.get((str(r.job_no), int(r.layer_no), r.mat_key), 0.0) for r in fin.itertuples()]
     fin['urgent'] = fin.delivery_date.notna() & (fin.delivery_date <= soon)
@@ -267,4 +265,6 @@ def plan(jobs, stock, base, weights, rules, laminates, step=None):
             res[mat] = r2
             info['relaxed'].append({'material': mat, 'jobs': sorted(set(late.job_no.astype(str)))})
     fin = fin.drop(columns=['got_kg', 'urgent'])
+    if not info['relaxed']:
+        info['alloc'] = (al, back)   # res is unchanged since: the results can use this instead of solving it again
     return fin, res, rows, info

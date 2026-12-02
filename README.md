@@ -1,4 +1,4 @@
-# Jumbo Roll Wastage
+# BATCH-MATCH
 
 Upload the ERP batch-lineage export (same layout as `BATCH MATCH TEST 3.xlsx`) and see two wastage figures:
 
@@ -102,3 +102,34 @@ normal rules (layer 1 = CEILING(B2B,10)). A 4 gsm heat-seal coating layer is not
   later job, the same rolls run longer (their other lanes go to the store as extra lanes), or an untouched roll cut under the same
   no-waste rule; it may swap a roll it has for a better one. Most kg first, then least waste. kg still missing is shown as not
   covered, with the reason, on the job card (more than 2 rolls would be needed, or not enough stock at that width).
+
+## Indexed data — only what a screen opens is loaded (`server/datastore.py`)
+
+The ERP Excel is **not** held in memory any more.
+- **Read once, in its own process.** When the file changes, `python -m server.build_store p1 …` reads and analyses it
+  (about 1.5 min) and writes an indexed store to `cache/p1_<file>_<code>_idx2/`: one file per table plus `index.sqlite`
+  (53 tables, each with indexes on the columns screens filter on: PO number, material, batch, layer, …). That process then
+  ends, so its memory is given back. The SAP file (`build_store sap`) and the Excel report (`build_store report`) work the
+  same way.
+- **The app opens only what is asked for.** Start-up opens the store in about a second with 0 MB of data loaded.
+  - Table screens read just the rows of the page shown (search, sort and filters run in the index): ~20–300 ms a page,
+    even on page 600 of 709.
+  - PO detail and jumbo trace read only that PO's / jumbo's rows.
+  - Whole tables (stock plan, buy list) are loaded when used and kept up to `P1_CACHE_MB` (default 200 MB), least
+    recently used dropped first.
+  - The menu shows "In memory: N MB of 340 MB"; click it (or open **Data index**) to see every table, which are indexed and on which columns, and which are in memory right now.
+  - **Changing data.** Users with "Change data" access (and the super admin) can, on **Data index**, click any table (the Excel rows or any of the result / lineage tables) and press the pencil on a row to change, delete it, or "Add a row".
+    Changes are kept in `phase2_data/edits.json` (every save and undo also in `edits_log.jsonl`) and never written into the Excel file. "Apply changes & re-analyse" builds the index again: Excel-row changes go in *before* the analysis (so every result, the buy list and the structures follow them), result-table changes *after* it. They are re-applied after every SAP refresh. A row is recognised by a fingerprint of its values; if the row itself changed since, the change shows "Row not found" instead of landing on another row.
+    Not yet covered: the open jobs' B2B / Inside B2B on Plan stock are read from the SAP sheet separately (`phase2/sap.py`), so Excel-row changes do not reach them.
+  - **Index settings (admin).** Memory limit, SAP refresh hours, file-check seconds, the source Excel file and extra indexed columns can be changed on the same page by users with "Index settings" access; they override `.env` and are saved in `phase2_data/index_settings.json`. "Rebuild index now" reads the file again.
+- Old caches are deleted automatically when a new store is ready.
+
+## Users and access
+
+Logins switch on when `SUPERADMIN_PASSWORD` is set in `.env` (restart after changing it). Until then the app is open to view, and changing data rows, index settings and users is off.
+
+- **Super admin** (`SUPERADMIN_USER`, default `superadmin`): every page, every action, and the **Users & access** page. Its password lives only in `.env`.
+- **Users & access** (super admin only): create users with a user name and password, tick the **pages** they may open (Home, Cutting waste, Rolls too wide, Best roll sizes, Plan stock, Download Excel, Data index) and the **actions** they may do (make stock plans, approve plans, change data, index settings). Quick-start presets: View everything, Planner, Plan approver, Plant, Data editor. Users can be changed, given a new password, switched off or removed; access changes apply on their next click, a new password or switching off signs them out.
+- Every `/api` call is checked on the server (`server/main.py`, `RULES`), not just hidden in the menu; anything not listed there is super admin only. Plans and data changes are saved under the signed-in user's name.
+- Stored in `phase2_data/` (never committed): `users.json` (salted PBKDF2 password hashes), `sessions.json` (hashes of sign-in tokens), `users_log.jsonl` (sign-ins and user changes). 5 wrong passwords lock that user name for 5 minutes.
+- Machine callers (e.g. IMS) need a user too: `POST /api/auth/login` returns a token valid for `AUTH_SESSION_HOURS`; send it as `Authorization: Bearer <token>`.

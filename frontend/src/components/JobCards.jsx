@@ -222,6 +222,11 @@ function AllocLine({ a, width, relaxed }) {
         <span className="bg-white border-2 border-ink rounded-full px-2 tnum">issue {kg(a.issue_kg, 1)} · {metres(a.issue_m)}</span>
         <span className="bg-ink text-white border-2 border-ink rounded-full px-2 tnum" title="Total kg of this roll in the store">in stock {kg(a.stock_kg, 1)}</span>
       </div>
+      {slit && a.strip_kg != null && a.strip_kg < a.stock_kg - 0.5 && (
+        <div className="text-[12px] font-extrabold text-blue-shade mt-0.5">
+          The {kg(a.stock_kg, 1)} is the whole {mm(a.roll_width)} roll — the {mm(width)} strip{a.lanes > 1 ? `s (${a.lanes})` : ''} hold{a.lanes > 1 ? '' : 's'} only {kg(a.strip_kg, 1)} of it
+        </div>
+      )}
       {slit && <div className="text-[12px] font-semibold text-fg2 mt-0.5">Cut plan: {a.pattern}{a.rest ? ` · rest: ${a.rest}` : ''}</div>}
       {relaxed && String(a.trim_type || '').startsWith('Waste') && (
         <div className="text-[12px] font-extrabold text-orange-shade mt-0.5">Urgent job: China PET cut with more edge waste than usual ({kg(a.trim_kg, 1)})</div>)}

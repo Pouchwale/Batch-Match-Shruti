@@ -3,6 +3,7 @@ import { Download, FileSpreadsheet, Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Card, HowTo, Note, PageHeader, Rule, Toggle } from '../components/ui'
 import { bounce } from '../components/ui'
+import { authHeaders } from '../lib'
 
 const SHEETS = ['Summary', 'Slitting Orders', 'Slitting Breakdown', 'Layer Check', 'Layer Breakdown', 'Ideal Sizes', 'Data Issues', 'Method']
 
@@ -14,7 +15,7 @@ export default function Report({ status }) {
   const go = async () => {
     setBusy(true); setErr(null); setDone(false)
     try {
-      const r = await fetch(`/api/report?recalc=${recalc}`, { method: 'POST' })
+      const r = await fetch(`/api/report?recalc=${recalc}`, { method: 'POST', headers: authHeaders() })
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText)
       const blob = await r.blob()
       const name = (r.headers.get('content-disposition') || '').match(/filename="?([^"]+)"?/)?.[1] || 'Wastage_Analysis.xlsx'

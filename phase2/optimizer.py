@@ -11,12 +11,45 @@ Model, per material (only identical material + micron is ever grouped):
 Width waste and kg waste are reported separately; nothing is mixed across materials.
 """
 import itertools
+import os
 import math
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-from ortools.linear_solver import pywraplp
+from ortools.linear_solver import pywraplp, linear_solver_pb2
+
+PAR_WORKERS = min(8, os.cpu_count() or 1)   # materials solved at the same time
+SOLVE_MS = int(os.environ.get('P2_SOLVE_MS') or 8000)    # time limit: cutting plan of one material
+LANES_MS = int(os.environ.get('P2_LANES_MS') or 3000)    # time limit: lanes -> jobs of one film and width
+
+# Answers of solved models, by the exact model. The same film with the same jobs and the same rolls gives the same
+# model, so pressing Make plan again (or another material changing) reuses its answer instead of solving it again.
+_SOLVED = {}
+_SOLVED_MAX = 5000
+import hashlib as _hashlib, threading as _threading
+_SOLVED_LOCK = _threading.Lock()
+
+
+def _solve(solver, limit_ms):
+    """solver.Solve(), remembered by model. Returns (values by variable index, objective) or (None, None)."""
+    mp = linear_solver_pb2.MPModelProto()
+    solver.ExportModelToProto(mp)
+    key = _hashlib.sha1(mp.SerializeToString(deterministic=True) + str(limit_ms).encode()).hexdigest()
+    with _SOLVED_LOCK:
+        hit = _SOLVED.get(key)
+    if hit is not None:
+        return hit
+    st = solver.Solve()
+    if st in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+        hit = ([v.solution_value() for v in solver.variables()], solver.Objective().Value())
+    else:
+        hit = (None, None)
+    with _SOLVED_LOCK:
+        if len(_SOLVED) >= _SOLVED_MAX:
+            _SOLVED.clear()
+        _SOLVED[key] = hit
+    return hit
 
 from . import config as C
 from .inputs import gsm_of
@@ -163,7 +196,7 @@ def solve(demand, supplies, weights, stock_cap=200, buy_cap=C.MAX_PATTERNS, hist
     """demand {width: kg}. Returns dict with the chosen pattern usage and totals, or None if the solver fails."""
     solver = pywraplp.Solver.CreateSolver('SCIP' if one_cut else 'GLOP')
     if one_cut:
-        solver.SetTimeLimit(8000)   # ms per material; best plan found so far is used
+        solver.SetTimeLimit(SOLVE_MS)   # ms per material; best plan found so far is used
     widths = sorted(demand)
     cols = []          # (supply, lanes, trim, var)
     zs = []            # one_cut: 'this roll is used' switches
@@ -208,9 +241,11 @@ def solve(demand, supplies, weights, stock_cap=200, buy_cap=C.MAX_PATTERNS, hist
         obj.SetCoefficient(unmet[w], weights['unmet'])
         obj.SetCoefficient(surplus[w], weights['surplus'] * (1 - fit_info(hist, w)[0]))
     obj.SetMinimization()
-    if solver.Solve() not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+    sol, objv = _solve(solver, SOLVE_MS if one_cut else 0)
+    if sol is None:
         return None
-    use = [(s, lanes, trim, v.solution_value()) for s, lanes, trim, v in cols if v.solution_value() > 1e-4]
+    val = lambda v: sol[v.index()]
+    use = [(s, lanes, trim, val(v)) for s, lanes, trim, v in cols if val(v) > 1e-4]
     made = {w: 0.0 for w in widths}
     from_stock = {w: 0.0 for w in widths}
     for s, lanes, trim, kg in use:
@@ -223,15 +258,15 @@ def solve(demand, supplies, weights, stock_cap=200, buy_cap=C.MAX_PATTERNS, hist
     input_kg = tot(lambda s, l, t: 1)
     return {
         'use': use, 'made': made, 'from_stock': from_stock,
-        'unmet_kg': sum(unmet[w].solution_value() for w in widths),
-        'unmet_by_w': {w: unmet[w].solution_value() for w in widths},
-        'surplus_kg': sum(surplus[w].solution_value() for w in widths),
+        'unmet_kg': sum(val(unmet[w]) for w in widths),
+        'unmet_by_w': {w: val(unmet[w]) for w in widths},
+        'surplus_kg': sum(val(surplus[w]) for w in widths),
         'input_kg': input_kg,
         'stock_kg': tot(lambda s, l, t: 0 if s.is_purchase else 1),
         'buy_kg': tot(lambda s, l, t: 1 if s.is_purchase else 0),
         'waste_kg': tot(lambda s, l, t: t / s.width if t < C.MIN_USABLE_MM else 0),
         'remnant_kg': tot(lambda s, l, t: t / s.width if t >= C.MIN_USABLE_MM else 0),
-        'objective': solver.Objective().Value(),
+        'objective': objv,
     }
 
 
@@ -422,11 +457,39 @@ def pick_scenarios(res):
 def run(jobs, stock, base, weights=None, buy=True):
     """buy=False: stock only — no purchase widths are tested."""
     weights = {**C.DEFAULT_WEIGHTS, **(weights or {})}
-    out = {}
-    for mat, jm in jobs.groupby('mat_key'):
-        out[mat] = optimise_material(mat, jm, stock[stock.mat_key == mat], base, weights, buy)
-        out[mat]['scenarios'] = pick_scenarios(out[mat])
-    return out
+    parts = [(mat, jm, stock[stock.mat_key == mat]) for mat, jm in jobs.groupby('mat_key')]
+
+    def one(p):
+        r = optimise_material(p[0], p[1], p[2], base, weights, buy)
+        r['scenarios'] = pick_scenarios(r)
+        return r
+    return dict(zip([p[0] for p in parts], _par_map(one, parts)))
+
+
+def run_alloc(jobs, stock, base, weights=None, buy=True):
+    """run() and stock_allocation() together: each material's lanes are given to its jobs as soon as that material's
+    cutting plan is ready, while other materials are still being solved. Same answers. Returns (res, rows, back)."""
+    weights = {**C.DEFAULT_WEIGHTS, **(weights or {})}
+    parts = [(mat, jm, stock[stock.mat_key == mat]) for mat, jm in jobs.groupby('mat_key')]
+
+    def one(p):
+        r = optimise_material(p[0], p[1], p[2], base, weights, buy)
+        r['scenarios'] = pick_scenarios(r)
+        return (r,) + _alloc_material(p[0], r, p[1])
+    outs = _par_map(one, parts)
+    res = {p[0]: o[0] for p, o in zip(parts, outs)}
+    return res, pd.DataFrame([x for o in outs for x in o[1]]), pd.DataFrame([x for o in outs for x in o[2]])
+
+
+def _par_map(fn, items):
+    """[fn(x) for x in items], up to PAR_WORKERS at the same time (the solver lets other threads run while it
+    works), results in the same order. Each material is its own problem, so the answers are the same as one by one."""
+    items = list(items)
+    if len(items) < 2 or PAR_WORKERS < 2:
+        return [fn(x) for x in items]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(PAR_WORKERS, len(items))) as ex:
+        return list(ex.map(fn, items))
 
 
 def chosen(res, scen):
@@ -586,7 +649,7 @@ def _assign_lanes(chunks, jobs, max_rolls):
     batch_of = {i: chunks[i]['batch_no'] for i in live}
     try:
         s = pywraplp.Solver.CreateSolver('SCIP')
-        s.SetTimeLimit(3000)
+        s.SetTimeLimit(LANES_MS)
         bl = {}
         for i in live:
             bl[batch_of[i]] = bl.get(batch_of[i], 0.0) + chunks[i]['left']
@@ -609,9 +672,10 @@ def _assign_lanes(chunks, jobs, max_rolls):
             for b in bl:
                 obj.SetCoefficient(z[b, k], -(1.0 + 1e-4 * bl[b]))      # 1 kg-equivalent per roll joined; smallest lane first
         obj.SetMaximization()
-        if s.Solve() in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+        sol, _ = _solve(s, LANES_MS)
+        if sol is not None:
             for k, _, _ in jobs:
-                out[k] = [(i, a[i, k].solution_value()) for i in live if a[i, k].solution_value() > 1e-6]
+                out[k] = [(i, sol[a[i, k].index()]) for i in live if sol[a[i, k].index()] > 1e-6]
             return out
     except Exception:
         pass
@@ -746,121 +810,132 @@ def stock_allocation(results, jobs):
     Demand the stock cannot cover is a 'Not in stock' row with 0 kg to issue.
     Lanes made beyond the demand (needed to fill a roll) are returned as rolls of that width (second table).
     Returns (rows, back_to_stock)."""
-    rows, back = [], []
-    for mat, res in results.items():
-        r = res['stock_only']
-        jm = jobs[jobs.mat_key == mat].sort_values(['delivery_date', 'prio_n', 'job_no'], na_position='last')
-        chunks = []
-        for u in (allocate(r) if r is not None else []):
-            s_, lanes, trim = u['s'], u['lanes'], u['trim']
-            used = float(sum(lanes))
-            for b in u['batches']:
-                for w in sorted(set(lanes), reverse=True):
-                    n = lanes.count(w)
-                    chunks.append({'batch_no': b['batch_no'], 'roll_type': b['roll_type'], 'roll_width': s_.width,
-                                   'roll_free_kg': b['free_kg'], 'roll_kg_used': b['allocated_kg'], 'roll_share': b['roll_share'],
-                                   'pattern': pattern_text(lanes, trim), 'lanes': len(lanes), 'trim_mm': trim, 'used_mm': used,
-                                   'w': w, 'n_lanes_w': n, 'lane_list': list(lanes), 'left': b['allocated_kg'] * n * w / s_.width})
-        # Which lane goes to which job: at most MAX_ROLLS_PER_JOB stock rolls per job layer (every extra roll is another
-        # join, and joins waste film). Solved per lane width; jobs due first get a little more weight.
-        jl = list(jm.itertuples())
-        n_jl = max(len(jl) - 1, 1)
-        asg, more_cap = {}, {}
-        for wv in sorted({j.req_w for j in jl}):
-            cw = [c for c in chunks if c['w'] == wv]
-            todo = [(i, float(j.required_kg), 1.0 - i / n_jl) for i, j in enumerate(jl) if j.req_w == wv and j.required_kg > 1e-6]
-            got = _assign_lanes(cw, todo, C.MAX_ROLLS_PER_JOB)
-            for i, lst in got.items():
-                asg[i] = [(cw[n], kg) for n, kg in lst]
-            for i, _, _ in todo:
-                asg.setdefault(i, [])
-        # stock rolls the cutting plan did not touch: the job may still use them (see the repair below)
-        touched = {c['batch_no'] for c in chunks}
-        spare = []
-        for sp_ in (res.get('supplies') or []):
-            for b in sp_.batches.itertuples():
-                if b.batch_no not in touched and b.free_kg > 0.05:
-                    spare.append({'batch_no': b.batch_no, 'roll_type': b.roll_type, 'width': float(b.width), 'free_kg': float(b.free_kg)})
-        for i, j in enumerate(jl):
-            need = j.required_kg
-            base_row = {'job_no': j.job_no, 'fg_name': j.fg_name, 'delivery_date': j.delivery_date, 'layer_no': j.layer_no,
-                        'layer_name': _layer_name(j),
-                        'material': mat, 'required_width': j.req_w, 'width_source': j.width_source, 'job_required_kg': j.required_kg}
-            # Repair. The cutting plan opens each roll only for the length the WHOLE list of jobs needs, so a job can end
-            # up short although the rolls it has (or others) hold plenty of film. When a job is short, pick the best at most
-            # MAX_ROLLS_PER_JOB rolls for all of it: lane kg already cut and not promised to a later job (free), the same
-            # roll run longer (its other lanes go to the store), or a roll nobody has touched. Most kg first, then the
-            # least waste/surplus; the job may swap a roll it has for a better one.
-            lack = need - sum(kg for _, kg in asg.get(i, []))
-            if lack > 0.05:
-                used_b = {c['batch_no'] for c, _ in asg.get(i, [])}
-                pending = {}
-                for k_, lst_ in asg.items():
-                    if isinstance(k_, int) and k_ > i:
-                        for c_, kg_ in lst_:
-                            pending[id(c_)] = pending.get(id(c_), 0.0) + kg_
-                cands = _sources(j.req_w, chunks, spare, pending, used_b, _WT)
-                plan = _pick_sources(cands, need, C.MAX_ROLLS_PER_JOB)
-                if sum(k for _, _, k in plan) > need - lack + 0.05:          # better than what the job has now
-                    sel = {}
-                    for m, kind, k in plan:
-                        e = sel.setdefault(id(m), [m, 0.0, 0.0])
-                        e[1 if kind == 'free' else 2] += k
-                    newasg = []
-                    for m, k_free, k_ext in sel.values():
-                        if m['kind'] == 'spare':
-                            r_, o_ = m['roll'], m['opt']
-                            lanes = [j.req_w] * o_['k']
-                            alloc_kg = k_ext * r_['width'] / (o_['k'] * j.req_w)
-                            ch = {'batch_no': r_['batch_no'], 'roll_type': r_['roll_type'], 'roll_width': r_['width'],
-                                  'roll_free_kg': r_['free_kg'], 'roll_kg_used': alloc_kg, 'roll_share': alloc_kg / r_['free_kg'],
-                                  'pattern': pattern_text(lanes, o_['trim']), 'lanes': o_['k'], 'trim_mm': o_['trim'],
-                                  'used_mm': float(o_['k'] * j.req_w), 'w': j.req_w, 'n_lanes_w': o_['k'], 'lane_list': lanes,
-                                  'left': k_ext}
-                            chunks.append(ch)
-                            spare.remove(r_)
-                            newasg.append((ch, k_ext))
-                        else:
-                            ch = m['chunk']
-                            if k_ext > 1e-9:
-                                _extend(chunks, ch, k_ext)
-                            newasg.append((ch, k_free + k_ext))
-                    asg[i] = newasg          # a roll the job gave up keeps its lane kg: it goes to the store as an extra lane
-                lack = need - sum(kg for _, kg in asg.get(i, []))
-                if lack > 0.05:              # still short: would more rolls give it (the roll limit), or is there no stock?
-                    chosen = {c['batch_no'] for c, _ in asg.get(i, [])}
-                    more = sum(m['free'] + m['ext'] for m in _sources(j.req_w, chunks, spare, pending, chosen, _WT)
-                               if m['batch_no'] not in chosen)
-                    more_cap[i] = more >= lack - 0.05
-            for c, take in sorted(asg.get(i, []), key=lambda x: -x[1]):
-                take = min(take, c['left'])
-                c['left'] -= take
-                need -= take
-                issue = take * c['roll_width'] / c['used_mm']
-                single = c['lanes'] == 1 and c['trim_mm'] == 0
-                rows.append({**base_row, 'batch_no': c['batch_no'], 'roll_type': c['roll_type'], 'roll_width': c['roll_width'],
-                             'wider_by_mm': c['roll_width'] - j.req_w, 'roll_free_kg': c['roll_free_kg'],
-                             'action': 'Use as is (same width)' if single else 'Slit', 'pattern': c['pattern'],
-                             'lanes_of_job_width': c['n_lanes_w'], 'trim_mm': c['trim_mm'],
-                             'trim_type': '-' if c['trim_mm'] == 0 else ('Waste (< 200 mm)' if c['trim_mm'] < C.MIN_USABLE_MM
-                                                                          else 'Reusable remnant (>= 200 mm)'),
-                             'choice': ('1st — exact width' if c['trim_mm'] == 0 else
-                                        f"1st — {c['trim_mm']:g} mm wider than needed" if c['trim_mm'] < C.MIN_USABLE_MM else
-                                        f"2nd — leaves a {c['trim_mm']:g} mm roll in store"),
-                             'required_kg': take, 'issue_kg': issue, 'trim_kg': issue - take, 'covered': 'From stock',
-                             'remnant_future': _future(res.get('future_fit'), c['trim_mm']) if c['trim_mm'] >= C.MIN_USABLE_MM else '',
-                             'roll_past_jobs': fit_info(res.get('future_fit'), c['roll_width'])[1]})
-            if need > 0.05:
-                limited = more_cap.get(i, False)     # more film exists, but only in more rolls than allowed
-                rows.append({**base_row, 'batch_no': 'NOT IN STOCK', 'roll_type': '-', 'roll_width': np.nan, 'wider_by_mm': np.nan,
-                             'roll_free_kg': np.nan, 'action': '-', 'pattern': '-', 'lanes_of_job_width': np.nan, 'trim_mm': np.nan,
-                             'trim_type': '-', 'required_kg': need, 'issue_kg': 0.0, 'trim_kg': 0.0, 'covered': 'Not covered by stock',
-                             'not_covered_why': (f'More than {C.MAX_ROLLS_PER_JOB} rolls would be needed (each roll gives only '
-                                                 f'part of the kg), so the rest is left out.' if limited
-                                                 else 'Not enough stock of this film at this width.')})
-        for c in chunks:
-            if c['left'] > 0.05:
-                back.append({'material': mat, 'batch_no': c['batch_no'], 'roll_width': c['roll_width'], 'pattern': c['pattern'],
-                             'width': c['w'], 'kg': c['left'], 'issue_kg': c['left'] * c['roll_width'] / c['used_mm'],
-                             'future': _future(res.get('future_fit'), c['w'])})
+    items = [(mat, res, jobs[jobs.mat_key == mat]) for mat, res in results.items()]
+    parts = _par_map(lambda x: _alloc_material(*x), items)
+    rows = [r for p in parts for r in p[0]]
+    back = [b for p in parts for b in p[1]]
     return pd.DataFrame(rows), pd.DataFrame(back)
+
+
+def _alloc_material(mat, res, jm):
+    """stock_allocation for one material (jm = its job layers). Returns (rows, back) as lists of dicts."""
+    rows, back = [], []
+    r = res['stock_only']
+    jm = jm.sort_values(['delivery_date', 'prio_n', 'job_no'], na_position='last')
+    chunks = []
+    for u in (allocate(r) if r is not None else []):
+        s_, lanes, trim = u['s'], u['lanes'], u['trim']
+        used = float(sum(lanes))
+        for b in u['batches']:
+            for w in sorted(set(lanes), reverse=True):
+                n = lanes.count(w)
+                chunks.append({'batch_no': b['batch_no'], 'roll_type': b['roll_type'], 'roll_width': s_.width,
+                               'roll_free_kg': b['free_kg'], 'roll_kg_used': b['allocated_kg'], 'roll_share': b['roll_share'],
+                               'pattern': pattern_text(lanes, trim), 'lanes': len(lanes), 'trim_mm': trim, 'used_mm': used,
+                               'w': w, 'n_lanes_w': n, 'lane_list': list(lanes), 'left': b['allocated_kg'] * n * w / s_.width})
+    # Which lane goes to which job: at most MAX_ROLLS_PER_JOB stock rolls per job layer (every extra roll is another
+    # join, and joins waste film). Solved per lane width; jobs due first get a little more weight.
+    jl = list(jm.itertuples())
+    n_jl = max(len(jl) - 1, 1)
+    asg, more_cap = {}, {}
+    # each lane width is its own problem (its own lanes, its own jobs): solved side by side, same answers
+    tasks = []
+    for wv in sorted({j.req_w for j in jl}):
+        cw = [c for c in chunks if c['w'] == wv]
+        todo = [(i, float(j.required_kg), 1.0 - i / n_jl) for i, j in enumerate(jl) if j.req_w == wv and j.required_kg > 1e-6]
+        tasks.append((cw, todo))
+    for (cw, todo), got in zip(tasks, _par_map(lambda t: _assign_lanes(t[0], t[1], C.MAX_ROLLS_PER_JOB), tasks)):
+        for i, lst in got.items():
+            asg[i] = [(cw[n], kg) for n, kg in lst]
+        for i, _, _ in todo:
+            asg.setdefault(i, [])
+    # stock rolls the cutting plan did not touch: the job may still use them (see the repair below)
+    touched = {c['batch_no'] for c in chunks}
+    spare = []
+    for sp_ in (res.get('supplies') or []):
+        for b in sp_.batches.itertuples():
+            if b.batch_no not in touched and b.free_kg > 0.05:
+                spare.append({'batch_no': b.batch_no, 'roll_type': b.roll_type, 'width': float(b.width), 'free_kg': float(b.free_kg)})
+    for i, j in enumerate(jl):
+        need = j.required_kg
+        base_row = {'job_no': j.job_no, 'fg_name': j.fg_name, 'delivery_date': j.delivery_date, 'layer_no': j.layer_no,
+                    'layer_name': _layer_name(j),
+                    'material': mat, 'required_width': j.req_w, 'width_source': j.width_source, 'job_required_kg': j.required_kg}
+        # Repair. The cutting plan opens each roll only for the length the WHOLE list of jobs needs, so a job can end
+        # up short although the rolls it has (or others) hold plenty of film. When a job is short, pick the best at most
+        # MAX_ROLLS_PER_JOB rolls for all of it: lane kg already cut and not promised to a later job (free), the same
+        # roll run longer (its other lanes go to the store), or a roll nobody has touched. Most kg first, then the
+        # least waste/surplus; the job may swap a roll it has for a better one.
+        lack = need - sum(kg for _, kg in asg.get(i, []))
+        if lack > 0.05:
+            used_b = {c['batch_no'] for c, _ in asg.get(i, [])}
+            pending = {}
+            for k_, lst_ in asg.items():
+                if isinstance(k_, int) and k_ > i:
+                    for c_, kg_ in lst_:
+                        pending[id(c_)] = pending.get(id(c_), 0.0) + kg_
+            cands = _sources(j.req_w, chunks, spare, pending, used_b, _WT)
+            plan = _pick_sources(cands, need, C.MAX_ROLLS_PER_JOB)
+            if sum(k for _, _, k in plan) > need - lack + 0.05:          # better than what the job has now
+                sel = {}
+                for m, kind, k in plan:
+                    e = sel.setdefault(id(m), [m, 0.0, 0.0])
+                    e[1 if kind == 'free' else 2] += k
+                newasg = []
+                for m, k_free, k_ext in sel.values():
+                    if m['kind'] == 'spare':
+                        r_, o_ = m['roll'], m['opt']
+                        lanes = [j.req_w] * o_['k']
+                        alloc_kg = k_ext * r_['width'] / (o_['k'] * j.req_w)
+                        ch = {'batch_no': r_['batch_no'], 'roll_type': r_['roll_type'], 'roll_width': r_['width'],
+                              'roll_free_kg': r_['free_kg'], 'roll_kg_used': alloc_kg, 'roll_share': alloc_kg / r_['free_kg'],
+                              'pattern': pattern_text(lanes, o_['trim']), 'lanes': o_['k'], 'trim_mm': o_['trim'],
+                              'used_mm': float(o_['k'] * j.req_w), 'w': j.req_w, 'n_lanes_w': o_['k'], 'lane_list': lanes,
+                              'left': k_ext}
+                        chunks.append(ch)
+                        spare.remove(r_)
+                        newasg.append((ch, k_ext))
+                    else:
+                        ch = m['chunk']
+                        if k_ext > 1e-9:
+                            _extend(chunks, ch, k_ext)
+                        newasg.append((ch, k_free + k_ext))
+                asg[i] = newasg          # a roll the job gave up keeps its lane kg: it goes to the store as an extra lane
+            lack = need - sum(kg for _, kg in asg.get(i, []))
+            if lack > 0.05:              # still short: would more rolls give it (the roll limit), or is there no stock?
+                chosen = {c['batch_no'] for c, _ in asg.get(i, [])}
+                more = sum(m['free'] + m['ext'] for m in _sources(j.req_w, chunks, spare, pending, chosen, _WT)
+                           if m['batch_no'] not in chosen)
+                more_cap[i] = more >= lack - 0.05
+        for c, take in sorted(asg.get(i, []), key=lambda x: -x[1]):
+            take = min(take, c['left'])
+            c['left'] -= take
+            need -= take
+            issue = take * c['roll_width'] / c['used_mm']
+            single = c['lanes'] == 1 and c['trim_mm'] == 0
+            rows.append({**base_row, 'batch_no': c['batch_no'], 'roll_type': c['roll_type'], 'roll_width': c['roll_width'],
+                         'wider_by_mm': c['roll_width'] - j.req_w, 'roll_free_kg': c['roll_free_kg'],
+                         'action': 'Use as is (same width)' if single else 'Slit', 'pattern': c['pattern'],
+                         'lanes_of_job_width': c['n_lanes_w'], 'trim_mm': c['trim_mm'],
+                         'trim_type': '-' if c['trim_mm'] == 0 else ('Waste (< 200 mm)' if c['trim_mm'] < C.MIN_USABLE_MM
+                                                                      else 'Reusable remnant (>= 200 mm)'),
+                         'choice': ('1st — exact width' if c['trim_mm'] == 0 else
+                                    f"1st — {c['trim_mm']:g} mm wider than needed" if c['trim_mm'] < C.MIN_USABLE_MM else
+                                    f"2nd — leaves a {c['trim_mm']:g} mm roll in store"),
+                         'required_kg': take, 'issue_kg': issue, 'trim_kg': issue - take, 'covered': 'From stock',
+                         'remnant_future': _future(res.get('future_fit'), c['trim_mm']) if c['trim_mm'] >= C.MIN_USABLE_MM else '',
+                         'roll_past_jobs': fit_info(res.get('future_fit'), c['roll_width'])[1]})
+        if need > 0.05:
+            limited = more_cap.get(i, False)     # more film exists, but only in more rolls than allowed
+            rows.append({**base_row, 'batch_no': 'NOT IN STOCK', 'roll_type': '-', 'roll_width': np.nan, 'wider_by_mm': np.nan,
+                         'roll_free_kg': np.nan, 'action': '-', 'pattern': '-', 'lanes_of_job_width': np.nan, 'trim_mm': np.nan,
+                         'trim_type': '-', 'required_kg': need, 'issue_kg': 0.0, 'trim_kg': 0.0, 'covered': 'Not covered by stock',
+                         'not_covered_why': (f'More than {C.MAX_ROLLS_PER_JOB} rolls would be needed (each roll gives only '
+                                             f'part of the kg), so the rest is left out.' if limited
+                                             else 'Not enough stock of this film at this width.')})
+    for c in chunks:
+        if c['left'] > 0.05:
+            back.append({'material': mat, 'batch_no': c['batch_no'], 'roll_width': c['roll_width'], 'pattern': c['pattern'],
+                         'width': c['w'], 'kg': c['left'], 'issue_kg': c['left'] * c['roll_width'] / c['used_mm'],
+                         'future': _future(res.get('future_fit'), c['w'])})
+    return rows, back

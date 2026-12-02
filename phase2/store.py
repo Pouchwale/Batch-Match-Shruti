@@ -1,10 +1,13 @@
 """Append-only records in phase2_data/: audit log, API sync status, saved plans, actual-vs-predicted feedback.
 Nothing here edits or deletes an earlier record; a plan's approval is a new event, not an overwrite of the prediction."""
 import json
+import threading
 import uuid
 from datetime import datetime
 
 from . import config as C
+
+LOCK = threading.RLock()     # several API reports are fetched at once; their records must not overwrite each other
 
 
 def _dir(*sub):
@@ -18,7 +21,7 @@ def _now():
 
 
 def _append(name, rec):
-    with open(_dir() / name, 'a', encoding='utf-8') as f:
+    with LOCK, open(_dir() / name, 'a', encoding='utf-8') as f:
         f.write(json.dumps(rec, default=str) + '\n')
 
 
@@ -38,10 +41,11 @@ def audit_log():
 
 
 def save_sync(kind, n):
-    p = _dir() / 'sync.json'
-    s = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
-    s[kind] = {'at': _now(), 'records': n}
-    p.write_text(json.dumps(s, indent=1), encoding='utf-8')
+    with LOCK:
+        p = _dir() / 'sync.json'
+        s = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+        s[kind] = {'at': _now(), 'records': n}
+        p.write_text(json.dumps(s, indent=1), encoding='utf-8')
 
 
 def last_sync():

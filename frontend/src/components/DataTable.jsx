@@ -1,7 +1,7 @@
 import { motion } from 'framer-motion'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Download, Search } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { NUMERIC, api, cell } from '../lib'
+import { NUMERIC, api, cell, withAuth } from '../lib'
 import { Chip, ErrorBox, Loading } from './ui'
 
 /** Pager: first / previous / next / last, and a box to type the page number to jump to (Enter or Go). */
@@ -39,6 +39,8 @@ function Rich({ v, fmt }) {
   }
   if (fmt === 'choice') return <Chip color={s.startsWith('1st') ? 'yellow' : 'blueTint'}>{s}</Chip>
   if (fmt === 'covered') return <Chip color={s === 'From stock' ? 'yellowTint' : 'pinkTint'}>{s}</Chip>
+  if (fmt === 'idxstate') return <Chip color={s === 'Indexed' ? 'blueTint' : 'white'}>{s}</Chip>
+  if (fmt === 'memstate') return <Chip color={s === 'Yes' ? 'pink' : 'white'}>{s}</Chip>
   if (fmt === 'status') return <Chip color={s === 'Approved' ? 'yellow' : s === 'Rejected' ? 'pinkTint' : 'white'}>{s}</Chip>
   if (fmt === 'flow') {
     return (
@@ -65,18 +67,21 @@ function Rich({ v, fmt }) {
  * Remote:  <DataTable tableKey="s1_material" params={{...}} />      (server pages / sorts / filters)
  * Local:   <DataTable data={{columns, rows}} />
  */
-export default function DataTable({ tableKey, params = {}, data, onRowClick, isSelected, rowClass, pageSize = 25,
-  maxHeight = 560, title, actions, emptyText = 'Nothing to show.', compact }) {
+export default function DataTable({ tableKey, endpoint, params = {}, data, onRowClick, isSelected, rowClass, pageSize = 25,
+  maxHeight = 560, title, actions, emptyText = 'Nothing to show.', compact, lead, cellClass, reloadKey = 0, noCsv, searchHint }) {
+  // endpoint: any URL that pages like /api/table (used by the Data index browser); lead = {label, render(row)}: a first
+  // column of buttons; cellClass(row, key): extra classes for one cell; reloadKey: change it to fetch the page again
   const [q, setQ] = useState('')
   const [dq, setDq] = useState('')
   const [sort, setSort] = useState(null)
   const [desc, setDesc] = useState(false)
   const [page, setPage] = useState(0)
-  const [remote, setRemote] = useState({ data: null, error: null, loading: !!tableKey })
+  const isRemote = !!(tableKey || endpoint)
+  const [remote, setRemote] = useState({ data: null, error: null, loading: isRemote })
   const pkey = JSON.stringify(params)
 
   useEffect(() => { const t = setTimeout(() => { setDq(q); setPage(0) }, 250); return () => clearTimeout(t) }, [q])
-  useEffect(() => { setPage(0) }, [pkey, tableKey])
+  useEffect(() => { setPage(0) }, [pkey, tableKey, endpoint])
 
   const qs = useMemo(() => {
     const u = new URLSearchParams({ ...params, page, size: pageSize })
@@ -86,13 +91,13 @@ export default function DataTable({ tableKey, params = {}, data, onRowClick, isS
   }, [pkey, page, pageSize, dq, sort, desc])  // eslint-disable-line
 
   useEffect(() => {
-    if (!tableKey) return
+    if (!isRemote) return
     let live = true
     setRemote(r => ({ ...r, loading: true, error: null }))
-    api(`/api/table/${tableKey}?${qs}`).then(d => live && setRemote({ data: d, error: null, loading: false }))
+    api(`${endpoint || `/api/table/${tableKey}`}?${qs}`).then(d => live && setRemote({ data: d, error: null, loading: false }))
       .catch(e => live && setRemote({ data: null, error: e, loading: false }))
     return () => { live = false }
-  }, [tableKey, qs])
+  }, [tableKey, endpoint, qs, reloadKey])  // eslint-disable-line
 
   // local mode: filter / sort / page in the browser
   const local = useMemo(() => {
@@ -123,7 +128,7 @@ export default function DataTable({ tableKey, params = {}, data, onRowClick, isS
     if (sort === k) { if (desc) { setSort(null); setDesc(false) } else setDesc(true) } else { setSort(k); setDesc(false) }
     setPage(0)
   }
-  const csvHref = tableKey ? `/api/table/${tableKey}.csv?${new URLSearchParams({ ...params, ...(dq ? { q: dq } : {}), ...(sort ? { sort, desc: desc ? '1' : '0' } : {}) })}` : null
+  const csvHref = tableKey && !noCsv ? withAuth(`/api/table/${tableKey}.csv?${new URLSearchParams({ ...params, ...(dq ? { q: dq } : {}), ...(sort ? { sort, desc: desc ? '1' : '0' } : {}) })}`) : null
   const localCsv = () => {
     const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`
     const lines = [data.columns.map(c => esc(c.label)).join(',')]
@@ -140,14 +145,14 @@ export default function DataTable({ tableKey, params = {}, data, onRowClick, isS
           {title && <div className="pw-micro truncate">{title}</div>}
           <div className="relative">
             <Search size={15} strokeWidth={2.6} className="absolute left-3 top-1/2 -translate-y-1/2" />
-            <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search this table"
+            <input value={q} onChange={e => setQ(e.target.value)} placeholder={searchHint || "Search this table"}
               className="pw-field !py-1.5 !pl-8 !text-[13px] w-56" />
           </div>
         </div>
         <div className="flex items-center gap-2">
           {actions}
           <span className="text-[12px] font-bold text-fg2 tnum">{total.toLocaleString('en-US')} rows</span>
-          {(csvHref || data) && (
+          {(csvHref || (data && !noCsv)) && (
             csvHref
               ? <a className="pw-btn pw-btn-outline pw-btn-sm" href={csvHref}><Download size={14} strokeWidth={2.6} /> CSV</a>
               : <button className="pw-btn pw-btn-outline pw-btn-sm" onClick={localCsv}><Download size={14} strokeWidth={2.6} /> CSV</button>
@@ -160,6 +165,7 @@ export default function DataTable({ tableKey, params = {}, data, onRowClick, isS
             <table className={`w-full border-collapse text-[13px] ${remote.loading && !data ? 'opacity-50' : ''} transition-opacity`}>
               <thead className="sticky top-0 z-10">
                 <tr className="bg-yellow">
+                  {lead && <th className="border-b-2 border-ink px-3 py-2.5 pw-micro text-ink text-left whitespace-nowrap sticky left-0 bg-yellow z-[1]">{lead.label}</th>}
                   {columns.map(c => (
                     <th key={c.key} onClick={() => clickSort(c.key)}
                       className={`border-b-2 border-ink px-3 py-2.5 pw-micro text-ink cursor-pointer select-none whitespace-nowrap hover:bg-yellow-shade
@@ -179,8 +185,10 @@ export default function DataTable({ tableKey, params = {}, data, onRowClick, isS
                     <motion.tr key={`${page}-${i}`} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.14, delay: Math.min(i, 20) * 0.008 }}
                       onClick={onRowClick ? () => onRowClick(r) : undefined}
                       className={`border-b border-ink/15 ${onRowClick ? 'cursor-pointer' : ''} ${sel ? 'bg-pink-tint' : rowClass?.(r) || (onRowClick ? 'hover:bg-yellow-tint' : 'hover:bg-yellow-tint/50')}`}>
+                      {lead && <td className={`px-2 ${compact ? 'py-1' : 'py-1.5'} align-top whitespace-nowrap sticky left-0 z-[1] ${sel ? 'bg-pink-tint' : 'bg-white'}`}
+                        onClick={e => e.stopPropagation()}>{lead.render(r)}</td>}
                       {columns.map((c, j) => (
-                        <td key={c.key} className={`px-3 ${compact ? 'py-1.5' : 'py-2'} align-top ${NUMERIC.has(c.fmt) ? 'text-right tnum whitespace-nowrap' : ''}
+                        <td key={c.key} className={`px-3 ${compact ? 'py-1.5' : 'py-2'} align-top ${cellClass?.(r, c.key) || ''} ${NUMERIC.has(c.fmt) ? 'text-right tnum whitespace-nowrap' : ''}
                           ${j === 0 ? 'font-bold' : 'font-medium'} ${['text', 'date'].includes(c.fmt) ? 'whitespace-nowrap' : ''} ${c.fmt === 'text' ? 'max-w-[420px] truncate' : ''}`}
                           title={c.fmt === 'text' && r[c.key] != null ? String(r[c.key]) : undefined}>
                           <Rich v={r[c.key]} fmt={c.fmt} />

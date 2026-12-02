@@ -1,5 +1,5 @@
 @echo off
-rem Jumbo Roll Wastage - starts the web app on http://localhost:8600
+rem BATCH-MATCH - starts the web app on http://localhost:8600
 cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
   echo First run: setting up Python environment, please wait...

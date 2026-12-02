@@ -1,8 +1,9 @@
-"""Jumbo Roll Wastage — web API (FastAPI) + the React page (frontend/dist).
+"""BATCH-MATCH — web API (FastAPI) + the React page (frontend/dist).
 
 Run:  .venv\\Scripts\\python -m uvicorn server.main:app --port 8600     (or double-click start.bat)
 """
 import json
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -12,12 +13,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from wastage import engine, excel_report
+from wastage import engine
 from phase2 import sap, store
 
-from . import core, p2
+from . import auth, core, datastore, edits, p2, settings
 
-app = FastAPI(title='Jumbo Roll Wastage', docs_url='/api/docs', openapi_url='/api/openapi.json')
+app = FastAPI(title='BATCH-MATCH', docs_url='/api/docs', openapi_url='/api/openapi.json')
 
 
 @app.on_event('startup')
@@ -29,10 +30,11 @@ def _startup():
 
 
 # ------------------------------------------------------------------ table registry
-# key -> (function(params) -> DataFrame, [(source column, label, format)])
+# key -> (function(params) -> DataFrame or datastore.Sql, [(source column, label, format)])
 # formats: text kg kg2 mm int pct date
+# A datastore.Sql table is read page by page from the file's index (only the rows on screen); a DataFrame is paged here.
 def _R(name):
-    return lambda q: core.need_p1()[2][name]
+    return lambda q: datastore.Sql(name)
 
 
 SC_COLS = [('orders', 'Orders', 'int'), ('orders_with_scrap', 'Orders with waste', 'int'), ('in_kg', 'Input kg', 'kg'),
@@ -44,17 +46,12 @@ LY_COLS = [('lines', 'Roll issues', 'int'), ('orders', 'FG orders', 'int'), ('is
 
 
 def _lines(q):
-    f = core.need_p1()[2]['fgi']
     m = q.get('matched') or 'All'
-    f = f if m == 'All' else f[f.inferred_layer == m]
-    return f.sort_values('extra_kg', ascending=False)
+    return datastore.Sql('fgi', None if m == 'All' else {'inferred_layer': m}, default_sort=('extra_kg', True))
 
 
 def _ideal(name):
-    def fn(q):
-        d = core.need_p1()[2][name]
-        return d[d.in_materials == q.get('material')]
-    return fn
+    return lambda q: datastore.Sql(name, {'in_materials': q.get('material')})
 
 
 def _p2(name):
@@ -245,22 +242,44 @@ def _buy_frame(q):
     return purchase.frame(d) if d else pd.DataFrame()
 
 
-def _frame(key, q):
+KEEP = ('po_no', 'layer_label', 'material', 'batch_no')       # sent with every row: rows are clicked on by these
+
+
+def _frame(key, q, page=None, size=None):
+    """(rows, columns, total rows). page / size = only that page (read straight from the index when the table is
+    indexed); None = every row (CSV download)."""
     if key not in TABLES:
         raise HTTPException(404, f'Unknown table {key}')
     fn, cols = TABLES[key]
-    df = fn(q)
-    if df is None:
-        df = pd.DataFrame()
-    cols = [c for c in cols if c[0] in df.columns]
+    src = fn(q)
     srch = (q.get('q') or '').strip().lower()
-    if srch and len(df):
-        hay = df[[c[0] for c in cols]].astype(str).agg(' '.join, axis=1).str.lower()
-        df = df[hay.str.contains(srch, regex=False)]
     s = q.get('sort')
+    desc = q.get('desc') == '1'
+    if isinstance(src, datastore.Sql):
+        st = core.store()
+        have = st.columns(src.table)
+        cols = [c for c in cols if c[0] in have]
+        if st.has_sql(src.table):
+            names = [c[0] for c in cols]
+            sel = names + [k for k in KEEP if k in have and k not in names]
+            df, total = st.page(src.table, sel, eq=src.eq, q=srch, search=names, sort=s if s in have else None, desc=desc,
+                                default_sort=src.default_sort,
+                                offset=(page or 0) * (size or 0), limit=size if page is not None else None)
+            return df, cols, total
+        df = src.frame(st)                    # not in the index: read the table itself
+    else:
+        df = src if src is not None else pd.DataFrame()
+        cols = [c for c in cols if c[0] in df.columns]
+    if srch and len(df):
+        sub = df[[c[0] for c in cols]].astype(object)
+        hay = sub.where(sub.notna(), '').astype(str).agg(' '.join, axis=1).str.lower()     # empty cells = '' (pandas 3)
+        df = df[hay.str.contains(srch, regex=False)]
     if s and s in df.columns:
-        df = df.sort_values(s, ascending=q.get('desc') != '1', na_position='last', kind='stable')
-    return df, cols
+        df = df.sort_values(s, ascending=not desc, na_position='last', kind='stable')
+    total = len(df)
+    if page is not None:
+        df = df.iloc[page * size:(page + 1) * size]
+    return df, cols, total
 
 
 @app.get('/api/sap/status')
@@ -287,17 +306,16 @@ def get_table(key: str, request: Request):
     if key.endswith('.csv'):            # this route matches first, so '<key>.csv' is handed to the CSV download here
         return get_csv(key[:-4], request)
     q = dict(request.query_params)
-    df, cols = _frame(key, q)
     page, size = int(q.get('page', 0)), min(int(q.get('size', 50)), 1000)
-    part = df.iloc[page * size:(page + 1) * size]
-    keep = [k for k in ('po_no', 'layer_label', 'material', 'batch_no') if k in df.columns]
+    part, cols, total = _frame(key, q, page, size)
+    keep = [k for k in KEEP if k in part.columns]
     t = core.table(part, cols, keep=keep)
-    return {**t, 'total': len(df), 'page': page, 'size': size}
+    return {**t, 'total': total, 'page': page, 'size': size}
 
 
 @app.get('/api/table/{key}.csv')
 def get_csv(key: str, request: Request):
-    df, cols = _frame(key, dict(request.query_params))
+    df, cols, _ = _frame(key, dict(request.query_params))
     d = df[[c[0] for c in cols]].rename(columns={c[0]: c[1] for c in cols})
     for c in cols:
         if c[2] == 'pct':
@@ -307,14 +325,159 @@ def get_csv(key: str, request: Request):
 
 
 # ------------------------------------------------------------------ status / upload
+@app.get('/api/index')
+def index_overview():
+    return core.clean(core.store().overview())
+
+
+# ------------------------------------------------------------------ admin: change data and index settings
+# Who may do what is checked for every /api call by the access middleware near the end of this file (server/auth.py);
+# here only the name of the logged-in user is taken for the change log.
+def _admin(request: Request):
+    u = getattr(request.state, 'user', None)
+    if u is None:
+        raise HTTPException(403, 'Changing data needs a login: set SUPERADMIN_PASSWORD in the .env file and restart the app.')
+    return u['username'] if u['super'] else u['name']
+
+
+def _kind(info, c):
+    return 'date' if c in info.get('dt', []) else 'bool' if c in info.get('bool', []) else 'num' if c in info.get('num', []) else 'text'
+
+
+def _row_label(row, cols):
+    """A short description of a row for the list of changes: its first few filled-in values."""
+    vals = [str(core.clean(row.get(c))) for c in cols if core.clean(row.get(c)) not in (None, '')]
+    return ' · '.join(v[:40] for v in vals[:4])
+
+
+@app.get('/api/index/settings')
+def index_settings():
+    cols = set()
+    st = core.P1['store']
+    if st is not None:
+        for t in st.man['tables'].values():
+            cols.update(t['cols'])
+    return core.clean({'settings': settings.all_values(), 'base_index_cols': list(datastore.INDEX_COLS),
+                       'all_columns': sorted(cols), 'source_path': str(core.SOURCE_FILE)})
+
+
+@app.post('/api/index/settings')
+async def save_index_settings(request: Request):
+    by = _admin(request)
+    body = await request.json()
+    try:
+        changed = settings.save({k: v for k, v in body.items() if k in settings.FIELDS}, by)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    core.apply_settings()
+    return {'ok': True, 'changed': changed, 'rebuild': bool({'extra_index_cols', 'source_file'} & set(changed))}
+
+
+@app.post('/api/index/rebuild')
+def index_rebuild(request: Request):
+    """Read the Excel file and build the whole index again (with all saved changes)."""
+    by = _admin(request)
+    settings.bump_rebuild(by)
+    core.apply_settings()
+    return {'ok': True}
+
+
+@app.get('/api/index/rows')
+def index_rows(name: str, page: int = 0, size: int = 25, q: str = '', col: str = '', sort: str = '', desc: str = '0'):
+    """Any table of the index, every column, page by page (the Data index browser)."""
+    st = core.store()
+    if name not in st.man['tables']:
+        raise HTTPException(404, f'Unknown table {name}')
+    size = max(1, min(size, 500))
+    df, total = st.browse(name, q=q, col=col or None, sort=sort or None, desc=desc == '1', offset=page * size, limit=size)
+    info = st.man['tables'][name]
+    marks = edits.by_fp(name)
+    rows = core.records(df)
+    for r in rows:
+        e = marks.get(r.get('_fp'))
+        if e is not None:
+            r['_edit'] = {'id': e['id'], 'op': e['op'], 'cols': list((e.get('changes') or e.get('values') or {}).keys())}
+    return {'columns': [{'key': c, 'label': c, 'fmt': _kind(info, c)} for c in info['cols']], 'rows': rows,
+            'total': total, 'page': page, 'size': size}
+
+
+@app.get('/api/edits')
+def edits_list():
+    return core.clean(core.edits_state())
+
+
+@app.post('/api/edits')
+async def edits_save(request: Request):
+    """Save one change: {table, op: edit | delete | add, rowid (edit / delete), changes {column: value} (edit),
+    values {column: value} (add), note}. It is used from the next build of the index (POST /api/edits/apply)."""
+    by = _admin(request)
+    b = await request.json()
+    st = core.store()
+    table, op = b.get('table'), b.get('op')
+    info = st.man['tables'].get(table)
+    if info is None:
+        raise HTTPException(404, f'Unknown table {table}')
+    if op not in ('edit', 'delete', 'add'):
+        raise HTTPException(400, 'op must be edit, delete or add')
+    vals = b.get('changes') if op == 'edit' else b.get('values') if op == 'add' else {}
+    vals = {str(k): (None if v is None else str(v)) for k, v in (vals or {}).items()}
+    bad = [c for c in vals if c not in info['cols']]
+    if bad:
+        raise HTTPException(400, f'Unknown column(s): {", ".join(bad)}')
+    try:
+        for c, v in vals.items():
+            edits.cast(_kind(info, c), v, c)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    note = str(b.get('note') or '')[:300]
+    try:
+        if op == 'add':
+            if not any(v not in (None, '') for v in vals.values()):
+                raise ValueError('Fill in at least one value for the new row.')
+            e = edits.save(table, 'add', None, values=vals, label=_row_label(vals, info['cols']), note=note, by=by)
+        else:
+            try:
+                row, fp = st.row(table, int(b.get('rowid')))
+            except (KeyError, TypeError, ValueError):
+                raise HTTPException(404, 'That row is not in the table any more. Refresh the page.')
+            if not fp:
+                raise HTTPException(409, 'This index was built before changes were possible. Press "Rebuild index now" first.')
+            before = {c: core.clean(row.get(c)) for c in (vals if op == 'edit' else info['cols'])}
+            e = edits.save(table, op, fp, changes=vals, before=before if op == 'edit' else {},
+                           label=_row_label(row, info['cols']), note=note, by=by)
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
+    return core.clean({'edit': e, 'state': core.edits_state()})
+
+
+@app.delete('/api/edits/{eid}')
+def edits_undo(eid: int, request: Request):
+    by = _admin(request)
+    try:
+        edits.remove(eid, by)
+    except KeyError:
+        raise HTTPException(404, f'Change {eid} not found')
+    return core.clean(core.edits_state())
+
+
+@app.post('/api/edits/apply')
+def edits_apply(request: Request):
+    """Build the index again with the saved changes: the analysis and every suggestion then use them."""
+    _admin(request)
+    core.start_load()
+    return core.clean(core.edits_state())
+
+
 @app.get('/api/status')
 def status():
-    s = {k: core.P1[k] for k in ('status', 'file', 'rows', 'message', 'started', 'mtime', 'loaded_at', 'refreshing', 'checked_at')}
+    s = {k: core.P1[k] for k in ('status', 'file', 'rows', 'message', 'started', 'mtime', 'loaded_at', 'refreshing', 'checked_at',
+                                 'build_s')}
     s['elapsed'] = time.time() - s['started'] if s['started'] else None
     s['path'] = str(core.SOURCE_FILE)
     s['watch_seconds'] = core.WATCH_SECONDS
     s['file_mtime'] = core._mtime()
     s['sap_refresh'] = core.refresh_status()
+    s['memory'] = core.memory()
     if core.P1['status'] == 'ready':
         s['rules'] = {'min_usable_mm': 200, 'exclude': engine.EXCLUDE_MATERIALS, 'min_b2b': engine.MIN_B2B, 'inside_gap': engine.INSIDE_GAP}
     return s
@@ -366,12 +529,21 @@ def chart(name: str):
 
 @app.get('/api/po/{po}')
 def po_detail(po: str, layer: str = '', material: str = ''):
-    raw, T, R, base = core.need_p1()
-    pos = R['ly_po_mat'].po_no
-    match = pos[pos.astype(str) == str(po)]
-    if match.empty:
+    st = core.store()
+    try:
+        po_n = float(str(po).strip())
+    except ValueError:
         raise HTTPException(404, f'PO {po} not found')
-    x, info = engine.po_detail(T, R, match.iloc[0])
+    # read only this PO's roll issues and the batches they came from (from the index), not the whole tables
+    f = st.select('R/fgi', {'Production Order No': [po_n]})
+    if f.empty:
+        raise HTTPException(404, f'PO {po} not found')
+    bat = st.select('T/bat', {'bkey': f.bkey.tolist()}, rowid=True)
+    par = {b.strip() for s_ in bat.parents.dropna() for b in str(s_).split('|') if b.strip() and b.strip() != 'nan'}
+    if par:
+        bat = pd.concat([bat, st.select('T/bat', {'Batch No': sorted(par)}, rowid=True)], ignore_index=True)
+    bat = bat.drop_duplicates('_rowid').sort_values('_rowid').drop(columns='_rowid').reset_index(drop=True)   # table order
+    x, info = engine.po_detail({'bat': bat, 'grn': core.P1['T']['grn']}, {'fgi': f}, po_n)
     if x.empty:
         raise HTTPException(404, f'No roll issues found for PO {po}.')
     x = x.copy()
@@ -431,10 +603,18 @@ def _jumbo_simple(rows, cuts, conv=None):
 
 @app.get('/api/jumbo')
 def jumbo(jumbo: str, po: str = ''):
-    raw, T, R, base = core.need_p1()
-    pos = R['ly_po_mat'].po_no
-    m = pos[pos.astype(str) == str(po)]
-    rows, cuts, info = engine.jumbo_trace(T, jumbo, m.iloc[0] if len(m) else None)
+    st = core.store()
+    try:
+        po_n = float(str(po).strip()) if str(po).strip() else None
+    except ValueError:
+        po_n = None
+    # read only what this jumbo's tree needs (from the index): the batches cut from it, their issues and the orders
+    jb = str(jumbo).strip()
+    bat = st.select('T/bat', like={'roots': jb})
+    iss = st.select('T/iss', {'bkey': bat.bkey.tolist()}) if len(bat) else st.select('T/iss', {})
+    conv = st.select('T/conv', {'conv_po': pd.to_numeric(iss['Production Order No'], errors='coerce').dropna().unique().tolist()})
+    T = {'bat': bat, 'iss': iss, 'conv': conv, 'grn': core.P1['T']['grn']}
+    rows, cuts, info = engine.jumbo_trace(T, jumbo, po_n)
     if rows.empty:
         raise HTTPException(404, f'Jumbo {jumbo} is not in the file as a batch.')
     return core.clean({
@@ -470,10 +650,13 @@ def ideal(material: str = ''):
 
 @app.post('/api/report')
 def report(recalc: bool = True):
-    raw, T, R, base = core.need_p1()
+    st = core.store()
     name = core.P1['file'] or 'file.xlsx'
     out = Path(tempfile.gettempdir()) / f"Jumbo_Roll_Wastage_{(core.P1['data_md5'] or 'x')[:8]}.xlsx"
-    excel_report.write_workbook(T, R, raw, str(out), source_name=name)
+    # the report needs every table and the Excel rows: built in its own process, so none of it stays in memory here
+    res = core._child('report', st.path, out, name)
+    if not res.get('ok'):
+        raise HTTPException(500, f"The Excel report could not be written: {res.get('error')}")
     if recalc:
         try:
             import pythoncom
@@ -570,10 +753,16 @@ def p2_roll(batch: str):
     return d
 
 
+def _who(request, body):
+    """The name saved with a plan or an approval: the logged-in user when logins are on, else the name typed in."""
+    u = getattr(request.state, 'user', None)
+    return (u['username'] if u['super'] else u['name']) if u else (body.get('who') or '').strip()
+
+
 @app.post('/api/p2/plans')
 async def p2_save(request: Request):
     body = await request.json()
-    who = (body.get('who') or '').strip()
+    who = _who(request, body)
     if not who:
         raise HTTPException(400, 'Enter your name.')
     pid = p2.save_plan(who)
@@ -585,7 +774,7 @@ async def p2_save(request: Request):
 @app.post('/api/p2/plans/{pid}/status')
 async def p2_plan_status(pid: str, request: Request):
     body = await request.json()
-    who = (body.get('who') or '').strip()
+    who = _who(request, body)
     if not who or body.get('status') not in ('Approved', 'Rejected'):
         raise HTTPException(400, 'Enter the approver name and a status.')
     store.set_plan_status(pid, body['status'], who)
@@ -604,6 +793,148 @@ def p2_feedback(pid: str):
         ('actual_width_pct', 'Actual % (mm)', 'pct'), ('hist_qty_pct', 'Historical % (kg)', 'pct'), ('slit_kg', 'Kg slit since', 'kg'),
         ('scrap_kg', 'Scrap kg', 'kg'), ('slit_orders', 'Slitting orders since', 'int'), ('issue_lines', 'Issue lines since', 'int'),
         ('verdict', 'Result', 'text')])})
+
+
+# ------------------------------------------------------------------ users, logins and access (server/auth.py)
+def _token(request: Request):
+    h = request.headers.get('authorization') or ''
+    if h.lower().startswith('bearer '):
+        return h[7:].strip()
+    return request.query_params.get('auth') if request.method == 'GET' else None     # file downloads (CSV links)
+
+
+@app.get('/api/auth/me')
+def auth_me(request: Request):
+    return {'enabled': auth.enabled(), 'user': auth.user_of(_token(request)) if auth.enabled() else None, **auth.catalogue()}
+
+
+@app.post('/api/auth/login')
+async def auth_login(request: Request):
+    if not auth.enabled():
+        raise HTTPException(409, 'Logins are switched off: set SUPERADMIN_PASSWORD in the .env file and restart the app.')
+    b = await request.json()
+    try:
+        tok, user = auth.login(str(b.get('username') or ''), str(b.get('password') or ''))
+    except ValueError as e:
+        raise HTTPException(401, str(e))
+    return {'token': tok, 'user': user, 'hours': auth.SESSION_HOURS}
+
+
+@app.post('/api/auth/logout')
+def auth_logout(request: Request):
+    auth.logout(_token(request))
+    return {'ok': True}
+
+
+@app.post('/api/auth/password')
+async def auth_password(request: Request):
+    b = await request.json()
+    try:
+        auth.change_own(request.state.user['username'], b.get('old'), b.get('new'))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {'ok': True}
+
+
+@app.get('/api/users')
+def users_list():
+    return core.clean({'users': auth.list_users(), **auth.catalogue()})
+
+
+@app.post('/api/users')
+async def users_create(request: Request):
+    b = await request.json()
+    try:
+        auth.create(b.get('username'), b.get('name'), b.get('password'), b.get('modules'), b.get('actions'),
+                    request.state.user['username'])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return core.clean({'users': auth.list_users()})
+
+
+@app.post('/api/users/{username}')
+async def users_update(username: str, request: Request):
+    b = await request.json()
+    try:
+        auth.update(username, request.state.user['username'], name=b.get('name'), modules=b.get('modules'),
+                    actions=b.get('actions'), active=b.get('active'), pw=b.get('password') or None)
+    except KeyError:
+        raise HTTPException(404, f'No user {username}')
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return core.clean({'users': auth.list_users()})
+
+
+@app.delete('/api/users/{username}')
+def users_delete(username: str, request: Request):
+    try:
+        auth.delete(username, request.state.user['username'])
+    except KeyError:
+        raise HTTPException(404, f'No user {username}')
+    return core.clean({'users': auth.list_users()})
+
+
+# Which permission each /api call needs: (method or '*', path pattern, any of these permissions). First match wins.
+# A permission is a page (module), an action, 'login' (any logged-in user), 'open' (no login) or 'super'.
+TABLE_MODULE = (('s1_', 'slitting'), ('s2_', 'layer'), ('id_', 'ideal'), ('p2_', 'stock'), ('sap_', 'stock'))
+RULES = [
+    ('*', r'/api/auth/(me|login|logout)', ('open',)),
+    ('*', r'/api/auth/password', ('login',)),
+    ('*', r'/api/users(/.*)?', ('super',)),
+    ('GET', r'/api/status', ('login',)),
+    ('GET', r'/api/table/.*', ('table',)),
+    ('GET', r'/api/summary', ('overview', 'layer')),
+    ('GET', r'/api/chart/slit_.*', ('slitting', 'overview')),
+    ('GET', r'/api/chart/layer_.*', ('layer', 'overview')),
+    ('GET', r'/api/chart/.*', ('overview', 'slitting', 'layer')),
+    ('GET', r'/api/(po/.*|jumbo)', ('layer', 'slitting', 'overview')),
+    ('GET', r'/api/ideal', ('ideal',)),
+    ('POST', r'/api/report', ('report',)),
+    ('POST', r'/api/p2/plans/[^/]+/status', ('stock_approve',)),
+    ('POST', r'/api/p2/(sync|run|rules|plans)', ('stock_plan',)),
+    ('POST', r'/api/sap/reload', ('stock_plan',)),
+    ('GET', r'/api/(p2/.*|sap/status)', ('stock',)),
+    ('POST', r'/api/(index/settings|index/rebuild|reload|refresh-sap)', ('index_settings',)),
+    ('POST', r'/api/edits(/.*)?', ('data_edit',)),
+    ('DELETE', r'/api/edits(/.*)?', ('data_edit',)),
+    ('GET', r'/api/(index(/.*)?|edits)', ('index',)),
+]
+# writes that never existed without a password: with logins switched off they stay off
+NEW_WRITES = re.compile(r'/api/(index/settings|index/rebuild|edits(/.*)?|users(/.*)?|auth/password)')
+LABELS = dict((m[0], m[1]) for m in auth.MODULES) | dict((a[0], a[1]) for a in auth.ACTIONS) | {'super': 'super admin only'}
+
+
+def _need(method, path):
+    for m, pat, perms in RULES:
+        if (m == '*' or m == method) and re.fullmatch(pat, path):
+            if perms == ('table',):
+                key = path[len('/api/table/'):].removesuffix('.csv')
+                return tuple(mod for pre, mod in TABLE_MODULE if key.startswith(pre)) or ('super',)
+            return perms
+    return ('super',)            # anything not listed here: super admin only
+
+
+@app.middleware('http')
+async def _access(request: Request, call_next):
+    path = request.url.path
+    request.state.user = None
+    if not path.startswith('/api/'):
+        return await call_next(request)                  # the web page itself (it shows the login screen)
+    need = _need(request.method, path)
+    if 'open' in need:
+        return await call_next(request)
+    if not auth.enabled():                               # logins switched off: the app works as before
+        if request.method != 'GET' and NEW_WRITES.fullmatch(path):
+            return JSONResponse({'detail': 'This needs a login. Set SUPERADMIN_PASSWORD in the .env file and restart the app.'}, 403)
+        return await call_next(request)
+    user = auth.user_of(_token(request))
+    if user is None:
+        return JSONResponse({'detail': 'Please log in.'}, 401)
+    request.state.user = user
+    if user['super'] or 'login' in need or any(auth.can(user, p) for p in need if p != 'super'):
+        return await call_next(request)
+    return JSONResponse({'detail': f'You do not have access to this ({" or ".join(LABELS.get(p, p) for p in need)}). '
+                                   'Ask the super admin.'}, 403)
 
 
 # ------------------------------------------------------------------ the React page

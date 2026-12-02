@@ -83,7 +83,52 @@ def reports():
     return pd.DataFrame(rows) if rows is not None else pd.DataFrame([body] if isinstance(body, dict) else [])
 
 
+PARALLEL_PAGES = 6   # pages asked for at the same time (each page takes ~1 s, mostly waiting on the server)
+
+
 def report_rows(report_id):
+    """All rows of one report. The first page shows the paging step; the rest are fetched PARALLEL_PAGES at a time.
+    Any surprise (a page whose nextOffset is not the expected next step, an error) -> fetched again one page at a time,
+    so the result is always exactly what page-by-page reading gives. Raises ApiError if a page fails."""
+    from concurrent.futures import ThreadPoolExecutor
+    body = _get(C.DATA_ENDPOINT, {'reportId': report_id, 'limit': C.PAGE_SIZE, 'offset': 0})
+    rows = _rows(body)
+    if rows is None:
+        raise ApiError(f'Report {report_id}: reply has no list of rows')
+    nxt = body.get('nextOffset') if isinstance(body, dict) else None
+    if not rows or nxt is None or len(rows) < C.PAGE_SIZE:
+        return pd.DataFrame(rows)
+    step = int(nxt)
+    if step != len(rows):
+        return _report_rows_serial(report_id)
+    out, offset, pages = [rows], step, 1
+    try:
+        with ThreadPoolExecutor(PARALLEL_PAGES) as ex:
+            while True:
+                offs = [offset + i * step for i in range(PARALLEL_PAGES)]
+                bodies = list(ex.map(lambda o: _get(C.DATA_ENDPOINT, {'reportId': report_id, 'limit': C.PAGE_SIZE,
+                                                                      'offset': o}), offs))
+                for o, b in zip(offs, bodies):
+                    rows = _rows(b)
+                    if rows is None:
+                        raise ApiError(f'Report {report_id}: reply has no list of rows')
+                    out.append(rows)
+                    pages += 1
+                    nxt = b.get('nextOffset') if isinstance(b, dict) else None
+                    if not rows or nxt is None or len(rows) < C.PAGE_SIZE:
+                        return pd.DataFrame([r for p in out for r in p])
+                    if int(nxt) != o + step:
+                        raise ValueError('paging step changed')
+                if pages >= C.MAX_PAGES:
+                    raise ApiError(f'Report {report_id}: more than {C.MAX_PAGES} pages — raise P2_MAX_PAGES')
+                offset = offs[-1] + step
+    except (ApiError, ValueError) as e:
+        if isinstance(e, ApiError) and 'more than' in str(e):
+            raise
+        return _report_rows_serial(report_id)
+
+
+def _report_rows_serial(report_id):
     """All rows of one report, page by page (limit / offset, following nextOffset). Raises ApiError if any page fails."""
     out, offset = [], 0
     for _ in range(C.MAX_PAGES):

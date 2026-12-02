@@ -8,6 +8,88 @@ import re, math, io
 from functools import reduce
 import numpy as np, pandas as pd
 
+
+# ---------------------------------------------------------------- fast group helpers
+# A Python lambda in groupby().agg() runs once per group through pandas (~0.3 ms each); with 100k+ groups that was
+# most of the analysis time. These do the same work for all groups in one pass and give the same text.
+_fg = lambda v: f'{v:g}'                   # 1060.0 -> '1060' (float as written)
+_fi = lambda v: str(int(v))                # 1060.0 -> '1060' (whole number)
+
+
+class Join:
+    """Text of each group's values, for gagg(). dropna: leave out blanks; as_str: values compared as text
+    (like s.astype(str)); unique / sort: like sorted(set(...)) (unique without sort keeps the first-seen order);
+    cap: keep the first `cap` values and add ',…(+N)'; cut: cut the text to this many characters."""
+    def __init__(self, fmt=str, sep=', ', dropna=True, as_str=False, unique=True, sort=True, empty='', cap=None, cut=None):
+        self.__dict__.update(fmt=fmt, sep=sep, dropna=dropna, as_str=as_str, unique=unique, sort=sort, empty=empty,
+                             cap=cap, cut=cut)
+
+    def texts(self, gid, vals, n):
+        d = pd.DataFrame({'g': np.asarray(gid, dtype=float), 'v': pd.Series(vals).to_numpy(dtype=object)})
+        d = d[d.g.notna()]                          # rows of a blank key are in no group (groupby dropna=True)
+        if self.dropna:
+            d = d[pd.notna(d.v)]
+        if self.as_str:
+            d['v'] = [str(x) for x in d.v]
+        if self.unique:
+            d = d.drop_duplicates(['g', 'v'])
+        d = d.sort_values(['g', 'v'] if self.sort else ['g'], kind='stable')
+        out = [[] for _ in range(n)]
+        fmt = self.fmt
+        for g, v in zip(d.g.to_numpy().astype(np.int64), d.v.to_numpy()):
+            out[g].append(fmt(v))
+        res = []
+        for o in out:
+            if not o:
+                res.append(self.empty); continue
+            t = self.sep.join(o if self.cap is None else o[:self.cap])
+            if self.cap is not None and len(o) > self.cap:
+                t += f',…(+{len(o) - self.cap})'
+            res.append(t if self.cut is None else t[:self.cut])
+        return res
+
+
+def gagg(frame, keys, dropna=True, sort=True, **spec):
+    """frame.groupby(keys, dropna, sort).agg(**spec) where a spec may be (column, Join(...)) as well as any pandas
+    aggregation. Same rows, same order, same columns as pandas gives."""
+    gb = frame.groupby(keys, dropna=dropna, sort=sort)
+    fast = {k: v for k, v in spec.items() if not isinstance(v[1], Join)}
+    out = gb.agg(**fast) if fast else gb.size().to_frame('_n')
+    slow = {k: v for k, v in spec.items() if isinstance(v[1], Join)}
+    if slow:
+        gid = gb.ngroup()
+        for k, (col, j) in slow.items():
+            out[k] = j.texts(gid, frame[col], len(out))
+    return out[list(spec)]
+
+
+def split_groups(frame, key, cols):
+    """{key value: {column: numpy array}} for each group (rows in file order), without building a DataFrame per
+    group; blank keys are left out, like groupby."""
+    f = frame[frame[key].notna()]
+    k = f[key].to_numpy()
+    order = np.argsort(k, kind='stable')
+    ks = k[order]
+    cut = np.flatnonzero(ks[1:] != ks[:-1]) + 1
+    starts = np.r_[0, cut]
+    ends = np.r_[cut, len(ks)]
+    arrs = {c: f[c].to_numpy()[order] for c in cols}
+    return {ks[a]: {c: arrs[c][a:b] for c in cols} for a, b in zip(starts, ends) if b > a}
+
+
+def _gmode(frame, key, col):
+    """Per group of `key`: the most common value of `col` (smallest on a tie, as Series.mode().iloc[0]); NaN when the
+    group has no value."""
+    d = frame[[key, col]].dropna()
+    n = d.groupby([key, col]).size().reset_index(name='n').sort_values([key, 'n', col], ascending=[True, False, True],
+                                                                         kind='stable')
+    return n.drop_duplicates(key).set_index(key)[col].reindex(frame[key].dropna().unique())
+
+
+def _nn(a):
+    """Values of an array that are not blank."""
+    return [x for x in a if not pd.isna(x)]
+
 REQUIRED_COLUMNS = [
     'GRN No', 'GRN Date', 'Vendor Name', 'GRN Item Code', 'GRN Item Name', 'GRN Width MM', 'GRN Batch No', 'GRN Batch Qty',
     'UOM', 'Batch Level', 'Batch Type', 'Parent Batch No', 'Slitting Prod Order No', 'Input Batches in Slitting PO',
@@ -107,6 +189,8 @@ def build(df):
             df[_c] = df[_c].where(~df[_c].astype(str).str.strip().eq(''), np.nan)
     df['SrcRow'] = df.index + 2  # Excel row number in the source sheet (header = row 1)
 
+    ROWS_REF = Join(_fi, ',', cap=15)      # sorted source rows, first 15 then ',…(+N)'
+
     def rows_ref(s, cap=15):
         v = sorted(set(int(x) for x in s))
         t = ','.join(map(str, v[:cap]))
@@ -150,7 +234,7 @@ def build(df):
 
     # ---------- 1. batch master ----------
     bkey = ['Batch No', 'Batch Item Code']
-    bat = df.groupby(bkey, sort=False).agg(
+    bat = gagg(df, bkey, sort=False,
         level=('Batch Level', 'max'), level_n=('Batch Level', 'nunique'),
         batch_type=('Batch Type', 'first'), item_name=('Batch Item Name', 'first'),
         created_on=('Batch Created On', 'first'),
@@ -162,13 +246,13 @@ def build(df):
         attr1=('Batch Attribute 1', 'first'), attr2=('Batch Attribute 2', 'first'),
         util_type=('Utilization Type', 'first'), util_type_n=('Utilization Type', 'nunique'),
         uom=('UOM', 'first'),
-        parents=('Parent Batch No', lambda s: ' | '.join(sorted(set(s.dropna().astype(str))))),
+        parents=('Parent Batch No', Join(sep=' | ', as_str=True)),
         n_parents=('Parent Batch No', 'nunique'),
-        roots=('GRN Batch No', lambda s: ' | '.join(sorted(set(s.astype(str))))),
+        roots=('GRN Batch No', Join(sep=' | ', as_str=True, dropna=False)),
         n_roots=('GRN Batch No', 'nunique'),
         grn_no=('GRN No', 'first'), grn_date=('GRN Date', 'first'),
         vendor=('Vendor Name', 'first'), po_no=('Purchase Order No', 'first'),
-        src_rows=('SrcRow', rows_ref), n_src_rows=('SrcRow', 'size'),
+        src_rows=('SrcRow', ROWS_REF), n_src_rows=('SrcRow', 'size'),
     ).reset_index()
     bat['width_from_name'] = bat['item_name'].map(width_from_name)
     bat['material'] = bat['item_name'].map(material_of)
@@ -183,17 +267,17 @@ def build(df):
     icols = ['Batch No', 'Batch Item Code', 'Production Order No', 'Issued Qty This Batch', 'First Issue No',
              'First Issue Date', 'Last Issue No', 'Last Issue Date', 'No of Issue Docs', 'Used In Layer']
     iraw = df[df['Production Order No'].notna()]
-    iss_lines = iraw.groupby(icols[:5] + ['Last Issue No'], dropna=False, sort=False).agg(
+    iss_lines = gagg(iraw, icols[:5] + ['Last Issue No'], dropna=False, sort=False,
         first_issue_date=('First Issue Date', 'first'), last_issue_date=('Last Issue Date', 'first'),
         n_issue_docs=('No of Issue Docs', 'first'), used_in_layer=('Used In Layer', 'first'),
-        src_rows=('SrcRow', rows_ref), wo_lines=('WO Line No', lambda s: ','.join(str(int(x)) for x in sorted(set(s.dropna()))))
+        src_rows=('SrcRow', ROWS_REF), wo_lines=('WO Line No', Join(_fi, ','))
     ).reset_index()
-    iss = iss_lines.groupby(['Batch No', 'Batch Item Code', 'Production Order No'], sort=False).agg(
+    iss = gagg(iss_lines, ['Batch No', 'Batch Item Code', 'Production Order No'], sort=False,
         issued_kg=('Issued Qty This Batch', 'sum'), n_issue_lines=('Issued Qty This Batch', 'size'),
-        issue_nos=('First Issue No', lambda s: ','.join(str(int(x)) for x in sorted(set(s)))),
+        issue_nos=('First Issue No', Join(_fi, ',', dropna=False)),
         first_issue_date=('first_issue_date', 'min'), last_issue_date=('last_issue_date', 'max'),
         used_in_layer=('used_in_layer', 'first'), wo_lines=('wo_lines', 'first'),
-        src_rows=('src_rows', lambda s: ','.join(s)[:200]),
+        src_rows=('src_rows', Join(sep=',', dropna=False, unique=False, sort=False, cut=200)),
     ).reset_index()
     iss['bkey'] = iss['Batch No'].astype(str) + '§' + iss['Batch Item Code'].astype(str)
 
@@ -202,9 +286,8 @@ def build(df):
              'Prod Order Planned Qty': 'po_planned_qty', 'Customer Code': 'customer', 'Laminate Layers': 'layers',
              'Structure': 'structure', 'B2B Width MM': 'b2b', 'Inside B2B Width MM': 'inside_b2b',
              'Layer 1 Width MM': 'file_L1', 'Layer 2 Width MM': 'file_L2', 'Layer 3 Width MM': 'file_L3'}
-    po = iraw.groupby('Production Order No').agg(**{v: (k, 'first') for k, v in pcols.items()},
-                                                 b2b_n=('B2B Width MM', 'nunique'),
-                                                 src_rows=('SrcRow', rows_ref)).reset_index()
+    po = gagg(iraw, 'Production Order No', **{v: (k, 'first') for k, v in pcols.items()},
+              b2b_n=('B2B Width MM', 'nunique'), src_rows=('SrcRow', ROWS_REF)).reset_index()
     conv_set = set(df['Slitting Prod Order No'].dropna())
     po['is_conv'] = po['Production Order No'].isin(conv_set)
     # Inside B2B blank or a dummy value (e.g. 1) -> estimate it as B2B - INSIDE_GAP (when B2B itself is real)
@@ -251,46 +334,53 @@ def build(df):
         return len(bins), bins, 'inferred by first-fit packing (ambiguous)'
 
     rows = []
-    cin_g = dict(tuple(cin.groupby('Production Order No')))
-    cout_g = dict(tuple(cout.groupby('conv_po')))
-    po_i = po.set_index('Production Order No')
+    # one dict of plain arrays per order (a pandas frame per order cost ~5 ms each, over 7,000+ orders)
+    ic = ['Batch No', 'issued_kg', 'level', 'issue_nos', 'Batch Item Code', 'width', 'material']
+    oc = ['Batch Item Code', 'item_name', 'created_qty', 'current_stock', 'Batch No', 'width', 'placeholder_qty',
+          'conv_po_n', 'material']
+    cin_g, cout_g = split_groups(cin, 'Production Order No', ic), split_groups(cout, 'conv_po', oc)
+    I0 = {c: cin[c].to_numpy()[:0] for c in ic}
+    O0 = {c: cout[c].to_numpy()[:0] for c in oc}
+    po_date = dict(zip(po['Production Order No'], po['po_date']))
+    po_status = dict(zip(po['Production Order No'], po['po_status']))
     for p in sorted(conv_set):
-        I = cin_g.get(p, cin.iloc[0:0]); O = cout_g.get(p, cout.iloc[0:0])
+        I = cin_g.get(p, I0); O = cout_g.get(p, O0)
+        n_i, n_o = len(I['Batch No']), len(O['Batch No'])
         r = {'conv_po': int(p)}
-        pr = po_i.loc[p] if p in po_i.index else None
-        r['po_date'] = pr['po_date'] if pr is not None else pd.NaT
-        r['po_status'] = pr['po_status'] if pr is not None else 'NOT IN FILE'
-        r['output_item'] = O['Batch Item Code'].iloc[0] if len(O) else np.nan
-        r['output_item_name'] = O['item_name'].iloc[0] if len(O) else np.nan
+        r['po_date'] = po_date.get(p, pd.NaT)
+        r['po_status'] = po_status.get(p, 'NOT IN FILE')
+        r['output_item'] = O['Batch Item Code'][0] if n_o else np.nan
+        r['output_item_name'] = O['item_name'][0] if n_o else np.nan
         r['n_in_stated'] = stated.get(p, np.nan)
-        r['n_in_found'] = I['Batch No'].nunique()
-        r['in_kg'] = I['issued_kg'].sum()
-        r['in_levels'] = ','.join(str(int(x)) for x in sorted(I['level'].dropna().unique()))
-        r['in_batches'] = ' | '.join(I['Batch No'].astype(str))
-        r['in_issue_nos'] = ' | '.join(I['issue_nos'].astype(str))
-        r['in_items'] = ' | '.join(sorted(set(I['Batch Item Code'].astype(str))))
-        in_w = sorted(set(I['width'].dropna()))
+        r['n_in_found'] = len(set(_nn(I['Batch No'])))
+        r['in_kg'] = np.nansum(I['issued_kg'].astype(float))
+        r['in_levels'] = ','.join(str(int(x)) for x in sorted(set(_nn(I['level']))))
+        r['in_batches'] = ' | '.join(str(x) for x in I['Batch No'])
+        r['in_issue_nos'] = ' | '.join(str(x) for x in I['issue_nos'])
+        r['in_items'] = ' | '.join(sorted(set(str(x) for x in I['Batch Item Code'])))
+        in_w = sorted(set(_nn(I['width'])))
         r['in_widths'] = '+'.join(f'{w:g}' for w in in_w) if in_w else ''
         r['W'] = in_w[0] if len(in_w) == 1 else np.nan
-        in_mat = sorted(set(I['material'].dropna()))
+        in_mat = sorted(set(_nn(I['material'])))
         r['in_materials'] = ' | '.join(in_mat)
-        r['n_out'] = len(O)
-        r['out_kg'] = O['created_qty'].sum()
-        r['out_stock_kg'] = O['current_stock'].sum()
-        r['out_batches'] = ' | '.join(O['Batch No'].astype(str))
-        ow = O['width'].dropna().tolist()
+        r['n_out'] = n_o
+        oq, ow_a = O['created_qty'].astype(float), O['width'].astype(float)
+        r['out_kg'] = np.nansum(oq)
+        r['out_stock_kg'] = np.nansum(O['current_stock'].astype(float))
+        r['out_batches'] = ' | '.join(str(x) for x in O['Batch No'])
+        ow = [x for x in ow_a.tolist() if x == x]
         r['out_widths'] = '+'.join(f'{w:g}' for w in sorted(ow, reverse=True))
-        r['out_lt200_n'] = int((O['width'] < 200).sum())
-        r['out_lt200_kg'] = O.loc[O['width'] < 200, 'created_qty'].sum()
-        r['out_gt1300_n'] = int((O['width'] > 1300).sum())
-        r['out_placeholder_n'] = int(O['placeholder_qty'].sum())
-        r['out_multi_conv_n'] = int((O['conv_po_n'] > 1).sum())
-        out_mat = sorted(set(O['material'].dropna()))
+        r['out_lt200_n'] = int((ow_a < 200).sum())
+        r['out_lt200_kg'] = np.nansum(oq[ow_a < 200])
+        r['out_gt1300_n'] = int((ow_a > 1300).sum())
+        r['out_placeholder_n'] = int(O['placeholder_qty'].astype(bool).sum())
+        r['out_multi_conv_n'] = int((O['conv_po_n'].astype(float) > 1).sum())
+        out_mat = sorted(set(_nn(O['material'])))
         r['out_material'] = ' | '.join(out_mat)
         lam = any('+' in m for m in out_mat) and not any('+' in m for m in in_mat)
-        if not len(O):
+        if not n_o:
             t = 'No output recorded'
-        elif not len(I):
+        elif not n_i:
             t = 'No input in file'
         elif lam or len(in_mat) >= 2:
             t = 'Lamination' + (' + slitting' if (in_w and ow and max(ow) < max(in_w) - 0.5) else '')
@@ -538,14 +628,15 @@ def analyze(T, raw):
     slit_po = set(conv.loc[conv.type.isin(['Slitting', 'Rewind / same width']), 'conv_po'])
     baby = bat[bat.conv_po.isin(slit_po)].copy()
     baby['roll_class'] = np.select([baby.width < 200, baby.width > 1300], ['Unusable (<200 mm)', 'INVALID (>1300 mm)'], 'Usable 200-1300 mm')
-    cons = fgi.groupby('Batch Item Code').agg(
-        fg_orders=('Production Order No', 'nunique'), fg_issued_kg=('issued_kg', 'sum'),
-        common_L1=('calc_L1', lambda s: s.mode().iloc[0] if s.notna().any() else np.nan),
-        common_L2=('calc_L2', lambda s: s.mode().iloc[0] if s.notna().any() else np.nan),
-        common_L3=('calc_L3', lambda s: s.mode().iloc[0] if s.notna().any() else np.nan),
-        pct_roll_ge_required=('extra_width_mm', lambda s: (s >= 0).mean() if s.notna().any() else np.nan),
-        median_extra_mm=('extra_width_mm', 'median'),
-    ).reset_index()
+    cg = fgi.groupby('Batch Item Code')
+    cons = cg.agg(fg_orders=('Production Order No', 'nunique'), fg_issued_kg=('issued_kg', 'sum'),
+                  median_extra_mm=('extra_width_mm', 'median'))
+    for c in ('calc_L1', 'calc_L2', 'calc_L3'):     # most common value (the smallest on a tie), like Series.mode()
+        cons['common_' + c[-2:]] = _gmode(fgi, 'Batch Item Code', c)
+    ew = fgi.extra_width_mm
+    cons['pct_roll_ge_required'] = (ew >= 0).groupby(fgi['Batch Item Code']).mean().where(cg.extra_width_mm.count() > 0)
+    cons = cons[['fg_orders', 'fg_issued_kg', 'common_L1', 'common_L2', 'common_L3', 'pct_roll_ge_required',
+                 'median_extra_mm']].reset_index()
     r3 = baby.groupby('Batch Item Code').agg(
         item_name=('item_name', 'first'), baby_width_mm=('width', 'first'), roll_class=('roll_class', 'first'),
         produced_kg=('created_qty', 'sum'), n_batches=('bkey', 'size'), stock_kg=('current_stock', 'sum'),
@@ -555,8 +646,9 @@ def analyze(T, raw):
 
     # ---------------- Report 4 detail: per baby roll with its jumbo ----------------
     cin = T['cin']
-    inp = cin.groupby('Production Order No').agg(jumbo_batches=('Batch No', lambda s: ' | '.join(s.astype(str))),
-                                                 jumbo_kg=('issued_kg', 'sum')).reset_index()
+    inp = gagg(cin, 'Production Order No', jumbo_batches=('Batch No', Join(sep=' | ', as_str=True, dropna=False,
+                                                                         unique=False, sort=False)),
+               jumbo_kg=('issued_kg', 'sum')).reset_index()
     r4d = baby.merge(conv[['conv_po', 'W', 'type', 'pattern', 'pattern_confidence', 'po_status']], on='conv_po', how='left') \
               .merge(inp, left_on='conv_po', right_on='Production Order No', how='left')
     R['r4d'] = r4d
@@ -866,23 +958,24 @@ def layer_reports(R):
     isp_, isb_ = s.inferred_layer.eq(LAYER_OK[0]), s.inferred_layer.eq(LAYER_OK[1])
     req_kg = s.issued_kg - s.extra_kg   # kg at the width the layer needs (issued kg minus the extra-width kg)
     used_kg = s.issued_kg / s.required_width * s.width   # user rule: issued kg / required mm x issued mm, per roll issue
-    wlist = lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique())) or '-'
+    wlist = Join(_fg, empty='-')      # sorted widths, e.g. '640, 650'; '-' when none
     sp = s.assign(p_issued_kg=s.issued_kg.where(isp_, 0.0), b_issued_kg=s.issued_kg.where(isb_, 0.0),
                   p_required_kg=req_kg.where(isp_, 0.0), b_required_kg=req_kg.where(isb_, 0.0),
                   p_used_kg=used_kg.where(isp_, 0.0), b_used_kg=used_kg.where(isb_, 0.0),
                   p_req_w=s.required_width.where(isp_), b_req_w=s.required_width.where(isb_),
-                  p_iss_w=s.width.where(isp_), b_iss_w=s.width.where(isb_)).groupby(k, dropna=False).agg(
+                  p_iss_w=s.width.where(isp_), b_iss_w=s.width.where(isb_))
+    sp = gagg(sp, k, dropna=False,
         p_issued_kg=('p_issued_kg', 'sum'), p_required_kg=('p_required_kg', 'sum'), p_used_kg=('p_used_kg', 'sum'),
         b_issued_kg=('b_issued_kg', 'sum'), b_required_kg=('b_required_kg', 'sum'), b_used_kg=('b_used_kg', 'sum'),
         p_req_width=('p_req_w', wlist), b_req_width=('b_req_w', wlist),
         p_iss_width=('p_iss_w', wlist), b_iss_width=('b_iss_w', wlist))
     sp['used_kg'] = sp.p_used_kg + sp.b_used_kg
-    mats = (s.assign(o=s.inferred_layer.eq(LAYER_OK[1])).sort_values(['o', 'material'])
-            .groupby(k, dropna=False).material.apply(lambda x: ' / '.join(dict.fromkeys(x.dropna().astype(str)))).rename('materials'))
+    mats = gagg(s.assign(o=s.inferred_layer.eq(LAYER_OK[1])).sort_values(['o', 'material']), k, dropna=False,
+                materials=('material', Join(sep=' / ', as_str=True, sort=False)))
     R['ly_fg'] = R['ly_fg'].merge(sp.reset_index(), on=k, how='left').merge(mats.reset_index(), on=k, how='left')
     # FG item view: one row per FG item + material (materials are not merged into one cell)
     km = k + ['material_layer', 'material']
-    fm = s.assign(used_kg=used_kg).groupby(km, dropna=False).agg(
+    fm = gagg(s.assign(used_kg=used_kg), km, dropna=False,
         **agg, used_kg=('used_kg', 'sum'),
         req_width=('required_width', wlist), iss_width=('width', wlist)).reset_index()
     fm['extra_pct'] = fm.extra_kg / fm.issued_kg
@@ -893,7 +986,7 @@ def layer_reports(R):
                        .drop(columns=['fg_extra', 'lay_o']).reset_index(drop=True)
     # same, one row per production order (Production Order No in the Excel) + material
     kp = ['Production Order No', 'po_date'] + k + ['layer_no', 'layer_label', 'material_layer', 'material']
-    pm = s.groupby(kp, dropna=False).agg(**agg, req_width=('required_width', wlist), iss_width=('width', wlist),
+    pm = gagg(s, kp, dropna=False, **agg, req_width=('required_width', wlist), iss_width=('width', wlist),
                                          structure=('structure', 'first')).reset_index()
     pm = mmpct(pm)
     pm['po_no'] = pd.to_numeric(pm['Production Order No'], errors='coerce').astype('Int64').astype(str)
@@ -904,7 +997,7 @@ def layer_reports(R):
         extra_pct=lambda g: g.extra_kg / g.issued_kg)).sort_values('extra_width_mm')
     R['ly_lines'] = s.sort_values('extra_kg', ascending=False)
     R['ly_fg_layer'] = grp(['inferred_layer', 'fg_code_po', 'fg_name_po'])
-    ws = lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique()))
+    ws = Join(_fg)                    # sorted widths, '' when none
     ms = s.groupby(['inferred_layer', 'material'], dropna=False).agg(**agg).reset_index()
     tw = s.groupby(['inferred_layer', 'material', 'width'], dropna=False).issued_kg.sum().reset_index().sort_values('issued_kg', ascending=False)
     tw = tw.groupby(['inferred_layer', 'material'], dropna=False).width.apply(
@@ -914,16 +1007,15 @@ def layer_reports(R):
     ms = mmpct(ms)
     ms['layer'] = ms.inferred_layer.map({LAYER_OK[0]: 'Printing', LAYER_OK[1]: 'Barrier/Sealant'})
     R['ly_mat_sum'] = ms.sort_values(['layer', 'extra_kg'], ascending=[False, False]).reset_index(drop=True)
-    mj = s.groupby(['material', 'Production Order No', 'po_date', 'fg_name_po'], dropna=False).agg(
+    mj = gagg(s, ['material', 'Production Order No', 'po_date', 'fg_name_po'], dropna=False,
         **agg, roll_widths=('width', ws), required=('required_width', ws)).reset_index()
     mj['extra_pct'] = mj.extra_kg / mj.issued_kg
     mj = mmpct(mj)
     mj['job'] = pd.to_numeric(mj['Production Order No'], errors='coerce').astype('Int64').astype(str)
     R['ly_mat_jobs'] = mj.sort_values('extra_kg', ascending=False).reset_index(drop=True)
-    j = s.groupby(['inferred_layer', 'Production Order No', 'po_date', 'fg_code_po', 'fg_name_po'], dropna=False).agg(
-        **agg, roll_widths=('width', lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique()))),
-        required=('required_width', lambda x: ', '.join(f'{v:g}' for v in sorted(x.dropna().unique()))),
-        materials=('item_name', lambda x: ', '.join(sorted(x.dropna().astype(str).unique())))).reset_index()
+    j = gagg(s, ['inferred_layer', 'Production Order No', 'po_date', 'fg_code_po', 'fg_name_po'], dropna=False,
+        **agg, roll_widths=('width', ws), required=('required_width', ws),
+        materials=('item_name', Join(as_str=True))).reset_index()
     j['extra_pct'] = j.extra_kg / j.issued_kg
     j['job'] = pd.to_numeric(j['Production Order No'], errors='coerce').astype('Int64').astype(str)
     R['ly_jobs'] = j.sort_values('extra_kg', ascending=False)

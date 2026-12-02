@@ -89,16 +89,16 @@ def _sync(source, n_demo):
         if source == 'api':
             if not C.api_configured():
                 raise api.ApiError('The API is not set up: add P2_API_BASE_URL and P2_API_KEY to the .env file, then restart.')
-            _set(step='Fetching open pouch jobs from the API')
-            jr = api.fetch_raw('jobs')
-            _set(step='Fetching current stock from the API')
-            sr = api.fetch_raw('stock')
-            _set(step='Fetching open label & sleeve jobs from the API')
-            lsr, ls_err = None, None
-            try:
-                lsr = api.fetch_raw('label_sleeve')
-            except api.ApiError as e:
-                ls_err = str(e)
+            _set(step='Fetching open jobs and current stock from the API')
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(3) as ex:          # the three reports are fetched at the same time
+                f_j, f_s, f_ls = (ex.submit(api.fetch_raw, k) for k in ('jobs', 'stock', 'label_sleeve'))
+                jr, sr = f_j.result(), f_s.result()
+                lsr, ls_err = None, None
+                try:
+                    lsr = f_ls.result()
+                except api.ApiError as e:
+                    ls_err = str(e)
             s = live.stock_from_api(sr)
             # structures (ready-made laminates, '+' in the name) known in the store, with the kg on hand (0 kg names
             # still tell which films are laminated together; the plan makes them when the store has none)
@@ -117,7 +117,9 @@ def _sync(source, n_demo):
             _set(jr=jr, sr=sr, lsr=lsr, ls_error=ls_err, jobs_raw=j, stock_raw=s, skipped=skipped, ctx=ctx)
         else:
             _set(step='Building the test snapshot from the loaded ERP file')
-            j, s = inputs.demo_from_phase1(raw, T, int(n_demo))
+            j, s = inputs.demo_from_phase1(raw.frame() if hasattr(raw, 'frame') else raw, T, int(n_demo))
+            if core.P1.get('store') is not None:
+                core.P1['store'].release('raw')        # the Excel rows are only needed for this: let them go again
             _set(jr=None, sr=None, lsr=None, ls_error=None, jobs_raw=j, stock_raw=s, skipped=None, ctx=None)
             notes = {'demo_n': int(n_demo)}
         _set(source=source, notes=notes)
@@ -159,7 +161,7 @@ def _run():
                                   'edge_mm': st['edge_mm'], 'no_waste': st['no_waste'], 'one_cut': st['one_cut'],
                                   'rules': rules, 'structures_made': int(tree.made.sum()), 'china_relaxed': info['relaxed']})
     _set(step='Preparing the results')
-    out = results(res, jobs, stock, base)
+    out = results(res, jobs, stock, base, alloc=info.pop('alloc', None))
     _set(status='ready', step='', message='', jobs=jobs, stock=stock, ji=ji, si=si, out=out, res=res, buy={},
          tree=tree, rule_info=info, finished=time.time())
 
@@ -210,10 +212,12 @@ def _rest_of_roll(al, fs):
     return al.apply(rest, axis=1) if len(al) else pd.Series(dtype=str)
 
 
-def results(res, jobs, stock, base):
+def results(res, jobs, stock, base, alloc=None):
+    """alloc = (rows, back) from the plan when it already distributed this same result (saves solving it twice)."""
     sm = O.scenario_summary(res, 'S', base)
     cmp_ = O.compare(sm)
-    al, back = O.stock_allocation(res, jobs)
+    al, back = alloc if alloc is not None else O.stock_allocation(res, jobs)
+    al, back = al.copy(), back.copy()
     if len(al):
         # metres (KG -> metre): required = required kg at the job width; issued = kg issued at the width issued
         # (a roll used as it is: its own width; a slit lane: the lane width plus its share of the trim)
@@ -336,9 +340,45 @@ def _allocs(al, jn, ln, mat):
     out = [{'batch_no': x.batch_no, 'roll_type': x.roll_type, 'roll_width': x.roll_width, 'wider_by': x.wider_by_mm,
             'pattern': x.pattern, 'required_kg': x.required_kg, 'issue_kg': x.issue_kg, 'stock_kg': x.roll_free_kg,
             'trim_kg': x.trim_kg, 'trim_type': x.trim_type, 'choice': x.choice, 'rest': getattr(x, 'rest_of_roll', ''),
-            'issue_m': getattr(x, 'issue_m', None), 'issue_width': getattr(x, 'issue_width', None)}
+            'issue_m': getattr(x, 'issue_m', None), 'issue_width': getattr(x, 'issue_width', None),
+            # kg of the roll that is this job's width: roll kg x (lanes of this width x width) / roll width
+            'lanes': int(x.lanes_of_job_width) if pd.notna(x.lanes_of_job_width) else 1,
+            'strip_kg': (x.roll_free_kg * (x.lanes_of_job_width if pd.notna(x.lanes_of_job_width) else 1) * x.required_width
+                         / x.roll_width) if pd.notna(x.roll_width) and x.roll_width else None}
            for x in fs.itertuples()]
     return out, float(fs.required_kg.sum()) if len(fs) else 0.0
+
+
+def _short_reason(mat, width, al):
+    """Why a layer is short when rolls of its film exist: the rolls wide enough that still hold film, and why they
+    were not cut for it (the strip left over would be waste, or the film is promised to other jobs)."""
+    st = S.get('stock')
+    if st is None or width is None or pd.isna(width):
+        return ''
+    fs = al[al.covered == 'From stock'] if al is not None and len(al) else al
+    used = fs.groupby('batch_no').issue_kg.sum() if fs is not None and len(fs) else pd.Series(dtype=float)
+    c = st[(st.mat_key == mat) & (st.width >= width)]
+    if c.empty:
+        return f'No roll of this film {width:g} mm or wider is in the store.'
+    left = (c.free_kg - c.batch_no.map(used).fillna(0)).clip(lower=0)
+    c = c.assign(left=left)
+    blocked, free = [], []
+    for x in c[c.left > 0.5].sort_values('width').itertuples():
+        n = int(x.width // width)
+        ok = any((x.width - k * width) <= (C.EDGE_TRIM_MM or 0) or (x.width - k * width) >= C.MIN_USABLE_MM for k in range(1, n + 1))
+        (free if ok else blocked).append(x)
+    parts = []
+    if blocked:
+        b = ', '.join(f"{x.width:g} mm ({x.left:.0f} kg)" for x in blocked[:4])
+        parts.append(f"Rolls {b} are in the store, but cutting {width:g} mm from them leaves a strip of "
+                     f"{C.EDGE_TRIM_MM + 1:g}–{C.MIN_USABLE_MM - 1:g} mm that can only be thrown away (rule: at most "
+                     f"{C.EDGE_TRIM_MM:g} mm edge trim).")
+    if free:
+        parts.append('Rolls ' + ', '.join(f"{x.width:g} mm ({x.left:.0f} kg)" for x in free[:4])
+                     + ' are kept for other jobs.')
+    if not parts:
+        parts.append('The rolls of this film that are wide enough are already used for other jobs.')
+    return ' '.join(parts)
 
 
 def _notes(r):
@@ -444,6 +484,8 @@ def job_cards():
         if al is not None and len(al) and 'not_covered_why' in al:
             nc_ = al[(al.job_no.astype(str) == jn) & (al.layer_no == ln) & (al.material == r.material) & (al.covered != 'From stock')]
             why_nc = str(nc_.not_covered_why.dropna().iloc[0]) if len(nc_) and nc_.not_covered_why.notna().any() else ''
+            if why_nc.startswith('Not enough stock') and len(nc_):
+                why_nc = _short_reason(r.material, w, al) or why_nc
         need = float(r.required_kg) if pd.notna(r.required_kg) else None
         make = _make(jn, getattr(r, 'rid', None), al)
         if make:

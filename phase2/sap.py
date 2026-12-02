@@ -2,6 +2,8 @@
 
 The file is re-read automatically whenever it changes (Excel saves it, or a macro refreshes it from SAP). Reading takes
 ~30 s, so it runs in the background and the last good copy stays in use meanwhile; a parsed copy is cached on disk.
+The read itself runs in a separate process (python -m server.build_store sap), so the big workbook never stays in the
+app's memory: the app only opens the small parsed copy.
 
 Width rule (company rule, same as everywhere else in the app):
   printing film (layer 1)          = CEILING(B2B, 10)
@@ -110,29 +112,43 @@ def _parse(df):
     return p, fg_inside
 
 
+def _cache_path():
+    h = hashlib.md5()
+    with open(FILE, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return CACHE_DIR / f'sap_{h.hexdigest()[:12]}_{VERSION}.pkl'
+
+
+def build_cache():
+    """Read the workbook and write the parsed copy. Called in its own process (server/build_store.py sap)."""
+    import io
+    cache = _cache_path()
+    CACHE_DIR.mkdir(exist_ok=True)
+    if not cache.exists():
+        df = pd.read_excel(io.BytesIO(FILE.read_bytes()), sheet_name=SHEET, engine='openpyxl', usecols=lambda c: c in COLS)
+        res = (*_parse(df), len(df))
+        tmp = cache.with_suffix('.tmp')
+        with open(tmp, 'wb') as f:
+            pickle.dump(res, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, cache)
+        for old in CACHE_DIR.glob('sap_*.pkl'):
+            if old != cache:
+                old.unlink(missing_ok=True)
+    return {'cache': cache.name}
+
+
 def _load():
     try:
         mt = _mtime()
-        data = FILE.read_bytes()
-        md5 = hashlib.md5(data).hexdigest()
-        CACHE_DIR.mkdir(exist_ok=True)
-        cache = CACHE_DIR / f'sap_{md5[:12]}_{VERSION}.pkl'
-        res = None
-        if cache.exists():
-            try:
-                with open(cache, 'rb') as f:
-                    res = pickle.load(f)
-            except Exception:
-                res = None
-        if res is None:
-            import io
-            df = pd.read_excel(io.BytesIO(data), sheet_name=SHEET, engine='openpyxl', usecols=lambda c: c in COLS)
-            res = (*_parse(df), len(df))
-            for old in CACHE_DIR.glob('sap_*.pkl'):
-                old.unlink(missing_ok=True)
-            with open(cache, 'wb') as f:
-                pickle.dump(res, f, protocol=pickle.HIGHEST_PROTOCOL)
-        p, fg_inside, n = res
+        cache = _cache_path()
+        if not cache.exists():          # read the workbook in a separate process (its memory is given back afterwards)
+            from server import core
+            r = core._child('sap')
+            if not r.get('ok'):
+                raise RuntimeError(r.get('error') or 'reading the SAP file failed')
+        with open(cache, 'rb') as f:
+            p, fg_inside, n = pickle.load(f)
         with LOCK:
             ST.update(status='ready', message='', mtime=mt, loaded_at=time.time(), rows=n, open=p,
                       fg_inside=fg_inside, loading=False)

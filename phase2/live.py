@@ -3,6 +3,7 @@
 Jobs  (report bom-pouch-open):         one row per PO with Layer 1-4 Material / Thick (mic) / Weight (kg) / Width (mm).
 Stock (report inventory-current-stock): batchCode, category, itemCode, itemDescription, location, quantity.
 """
+import functools
 import re
 
 import numpy as np
@@ -47,10 +48,15 @@ def _canon_part(part):
 
 
 def canon(name):
+    return _canon_text(str(name))
+
+
+@functools.lru_cache(maxsize=50000)     # the same few hundred names come up tens of thousands of times
+def _canon_text(name):
     """Material key used to match jobs, stock and history: '<micron> mic <film>' per layer, laminate parts joined
     with ' + '. Supplier / grade words (CC, CT, HST, high OD, film, brand) are ignored (China PET is kept apart); matte, white, milky,
     met, pearl and gloss are kept because they are different films. Widths in the name are dropped."""
-    s = re.sub(r'(\d+(?:\.\d+)?)\s*mm\b', ' ', str(name), flags=re.I)
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*mm\b', ' ', name, flags=re.I)
     parts = [_canon_part(x) for x in s.split('+') if x.strip()]
     parts = [p for p in parts if p]
     return ' + '.join(parts)
